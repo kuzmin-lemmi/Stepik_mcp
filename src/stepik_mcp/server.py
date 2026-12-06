@@ -52,7 +52,11 @@ mcp = MCPServer(
         "(stepik_check_lesson) и обновляй запись урока после правки. Замечания показывай в чате коротко: номер, "
         "место (шаг, цитата), суть и варианты исправления; полный текст — в отчёте. Урок меняй только после "
         "ответа автора, принятые пункты вноси все сразу. "
-        "Запись на Stepik только через stepik_plan_push -> показ diff автору -> явное подтверждение -> stepik_apply_push. "
+        "Запись на Stepik через stepik_plan_push -> stepik_apply_push. Если автор уже явно попросил опубликовать "
+        "(«публикуй», «выложи на степик», «переноси на степик») и в плане нет confirm_steps/confirm_delete, "
+        "сразу вызывай stepik_apply_push без повторного вопроса (итог и diff покажи в ответе). Если автор просил "
+        "только правку или план без команды публиковать — покажи diff и жди «да». Для confirm_steps (шаги, которые "
+        "уже решали ученики) и confirm_delete (удаление) всегда нужно явное подтверждение. "
         "stepik_cache_lesson записывает рабочий Markdown в локальную папку курсов (COURSE_WORKSPACE_ROOT). "
         "Для получения урока по номеру используй stepik_cache_lesson: ответ содержит путь, а не полный текст. "
         "Затем читай и редактируй локальный файл только в нужном объёме. Не дублируй весь урок в чате. "
@@ -524,14 +528,42 @@ def stepik_plan_create_lesson(course_id: int, draft_path: str, module_position: 
 
 
 @mcp.tool(
-    description="План перестановки урока внутри его модуля на Stepik. Ничего не отправляет. lesson_position — "
-    "текущий номер вида 6.2, new_position — новое место в модуле (число). Применяется stepik_apply_push после "
-    "подтверждения автора; номера соседних уроков сдвинутся, .course.json обновится, файлы уроков не переносятся.",
+    description="План перестановки урока внутри его модуля или переноса в другой модуль на Stepik. Ничего не отправляет. "
+    "lesson_position — текущий номер вида 6.2; new_position — новое место в модуле (число, при переносе в другой модуль "
+    "по умолчанию в конец); target_module_position — номер целевого модуля (если нужно перенести урок в другой модуль). "
+    "Применяется stepik_apply_push после подтверждения автора; номера соседних уроков сдвинутся, .course.json обновится, "
+    "локальные файлы уроков не переносятся.",
     annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
 )
-def stepik_plan_move_lesson(course_id: int, lesson_position: str, new_position: int) -> str:
-    return _run(lambda: json.dumps(publish.plan_move_lesson(CLIENT, course_id, lesson_position, new_position),
+def stepik_plan_move_lesson(course_id: int, lesson_position: str, new_position: int | None = None,
+                            target_module_position: int | None = None) -> str:
+    return _run(lambda: json.dumps(
+        publish.plan_move_lesson(CLIENT, course_id, lesson_position, new_position, target_module_position),
+        ensure_ascii=False, indent=2))
+
+
+@mcp.tool(
+    description="План создания нового модуля (секции) на Stepik. Ничего не отправляет. title — название модуля; "
+    "position — номер позиции модуля в курсе (по умолчанию в конец). Применяется stepik_apply_push после подтверждения "
+    "автора; номера следующих модулей сдвинутся, .course.json обновится.",
+    annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+)
+def stepik_plan_create_section(course_id: int, title: str, position: int | None = None) -> str:
+    return _run(lambda: json.dumps(publish.plan_create_section(CLIENT, course_id, title, position),
                                    ensure_ascii=False, indent=2))
+
+
+@mcp.tool(
+    description="План переименования и/или перестановки модуля (секции) на Stepik. Ничего не отправляет. "
+    "module_position — текущий номер модуля; title — новое название (необязательно); new_position — новая позиция "
+    "модуля в курсе (необязательно). Применяется stepik_apply_push после подтверждения автора; .course.json обновится.",
+    annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+)
+def stepik_plan_update_section(course_id: int, module_position: int, title: str | None = None,
+                               new_position: int | None = None) -> str:
+    return _run(lambda: json.dumps(
+        publish.plan_update_section(CLIENT, course_id, module_position, title, new_position),
+        ensure_ascii=False, indent=2))
 
 
 @mcp.tool(
@@ -546,9 +578,11 @@ def stepik_plan_delete_lesson(course_id: int, lesson_position: str) -> str:
 
 
 @mcp.tool(
-    description="Публикует на Stepik план из stepik_plan_push, stepik_rollback_lesson или "
-    "stepik_plan_create_lesson, stepik_plan_move_lesson, stepik_plan_delete_lesson: загружает картинки, меняет, добавляет или восстанавливает шаги, создаёт, переименовывает, переставляет и удаляет уроки. Вызывать только после того, как автор увидел diff и явно "
-    "подтвердил публикацию. confirm_steps — step_id из плана, которые уже решали ученики; передавайте их, только "
+    description="Публикует на Stepik план из stepik_plan_push, stepik_rollback_lesson, "
+    "stepik_plan_create_lesson, stepik_plan_move_lesson, stepik_plan_delete_lesson, "
+    "stepik_plan_create_section или stepik_plan_update_section: загружает картинки, меняет, добавляет или восстанавливает шаги, создаёт, переименовывает, переставляет и удаляет уроки и модули. Если автор уже явно попросил "
+    "опубликовать и в плане нет confirm_steps/confirm_delete — вызывай сразу после stepik_plan_* без повторного "
+    "подтверждения; иначе — после показа diff и подтверждения автора. confirm_steps — step_id из плана, которые уже решали ученики; передавайте их, только "
     "если автор согласился изменить именно эти шаги. confirm_delete — ровно те step_id, которые план удаляет; "
     "передавайте их, только если автор подтвердил удаление (для удаления урока — [lesson_id]). Перед записью проверяет, что файл и урок на Stepik не "
     "менялись, и сохраняет снимок урока в snapshots/.",

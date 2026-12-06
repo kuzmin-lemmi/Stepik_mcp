@@ -585,8 +585,8 @@ def _save_plan(folder, course_id, lesson_position, lesson_id, lesson_path, file_
         "diff_path": str(diff_path),
         **({"confirm_steps": confirm} if confirm else {}),
         **({"confirm_delete": deletes} if deletes else {}),
-        "note": "На Stepik ничего не отправлено. Покажите автору diff и вызывайте stepik_apply_push "
-                "только после его явного подтверждения."
+        "note": "На Stepik ничего не отправлено. Если автор уже явно попросил опубликовать и нет confirm_steps/confirm_delete — "
+                "можно сразу вызывать stepik_apply_push; иначе покажите автору diff и дождитесь подтверждения."
                 + (" Шаги из confirm_steps уже решали ученики: передайте их в confirm_steps, только если "
                    "автор согласился изменить именно их." if confirm else "")
                 + (" Удаление нельзя отменить на Stepik (откат создаст шаг заново, но без комментариев и "
@@ -792,6 +792,8 @@ def apply_push(client, course_id, plan_id, confirm_steps=None, confirm_delete=No
         return _apply_create_lesson(client, folder, plan_path, plan)
     if plan.get("kind") in ("move_lesson", "delete_lesson"):
         return _apply_lesson_plan(client, folder, plan_path, plan, confirm_delete)
+    if plan.get("kind") in ("create_section", "update_section"):
+        return _apply_section_plan(client, folder, plan_path, plan)
     needed = {op["step_id"] for op in plan["operations"] if op.get("confirm")}
     missing = sorted(needed - set(confirm_steps or []))
     if missing:
@@ -1169,23 +1171,56 @@ def _lesson_plan(client, course_id, lesson_position, kind, **extra):
     return plan, item, units
 
 
-def plan_move_lesson(client, course_id, lesson_position, new_position):
-    """План перестановки урока внутри его модуля. Ничего не отправляет."""
+def plan_move_lesson(client, course_id, lesson_position, new_position=None, target_module_position=None):
+    """План перестановки урока внутри модуля или переноса в другой модуль. Ничего не отправляет."""
     module = lesson_position.split(".")[0]
-    folder = _course_folder(course_id)
-    manifest = json.loads(_inside(folder, ".course.json").read_text(encoding="utf-8"))
-    count = sum(1 for key in manifest["lessons"] if key.split(".")[0] == module)
-    if type(new_position) is not int or not 1 <= new_position <= count:
-        raise StepikError(f"Новая позиция урока в модуле {module}: от 1 до {count}", status=400)
-    plan, item, units = _lesson_plan(client, course_id, lesson_position, "move_lesson", new_position=new_position)
-    if [uid for uid, _, _ in units].index(item["unit_id"]) + 1 == new_position:
-        _inside(folder, f".stepik/plans/{plan['plan_id']}.json").unlink()
-        return {"status": "nothing_to_push", "note": f"Урок уже стоит на позиции {module}.{new_position}."}
+    if target_module_position is not None:
+        if type(target_module_position) is not int or target_module_position < 1:
+            raise StepikError("target_module_position должен быть положительным целым числом", status=400)
+        if str(target_module_position) == module:
+            target_module_position = None
+
+    if target_module_position is None:
+        if new_position is None:
+            raise StepikError("Укажите new_position или target_module_position", status=400)
+        folder = _course_folder(course_id)
+        manifest = json.loads(_inside(folder, ".course.json").read_text(encoding="utf-8"))
+        count = sum(1 for key in manifest["lessons"] if key.split(".")[0] == module)
+        if type(new_position) is not int or not 1 <= new_position <= count:
+            raise StepikError(f"Новая позиция урока в модуле {module}: от 1 до {count}", status=400)
+        plan, item, units = _lesson_plan(client, course_id, lesson_position, "move_lesson", new_position=new_position)
+        if [uid for uid, _, _ in units].index(item["unit_id"]) + 1 == new_position:
+            _inside(folder, f".stepik/plans/{plan['plan_id']}.json").unlink()
+            return {"status": "nothing_to_push", "note": f"Урок уже стоит на позиции {module}.{new_position}."}
+        return {"status": "planned", "plan_id": plan["plan_id"], "kind": "move_lesson",
+                "lesson": f"{lesson_position} {item.get('title', '')}".strip(),
+                "move_to": f"{module}.{new_position}",
+                "note": "На Stepik ничего не отправлено. Номера уроков модуля между старой и новой позицией сдвинутся. "
+                        "Применяется stepik_apply_push после подтверждения автора."}
+
+    _check_allowed(client, course_id)
+    sections = _course_sections(client, course_id)
+    target_section = next((row for row in sections if row.get("position") == target_module_position), None)
+    if target_section is None:
+        raise StepikError(f"В курсе {course_id} нет модуля {target_module_position}", status=404)
+    target_units = _section_units(client, target_section["id"])
+    position = len(target_units) + 1 if new_position is None else new_position
+    if type(position) is not int or not 1 <= position <= len(target_units) + 1:
+        raise StepikError(f"Новая позиция урока в модуле {target_module_position}: от 1 до {len(target_units) + 1}",
+                          status=400)
+    plan, item, _ = _lesson_plan(
+        client, course_id, lesson_position, "move_lesson",
+        new_position=position,
+        target_section_id=target_section["id"],
+        target_module_position=target_module_position,
+        target_section_units=[uid for uid, _, _ in target_units],
+    )
     return {"status": "planned", "plan_id": plan["plan_id"], "kind": "move_lesson",
             "lesson": f"{lesson_position} {item.get('title', '')}".strip(),
-            "move_to": f"{module}.{new_position}",
-            "note": "На Stepik ничего не отправлено. Номера уроков модуля между старой и новой позицией сдвинутся. "
-                    "Применяется stepik_apply_push после подтверждения автора."}
+            "move_to": f"{target_module_position}.{position}",
+            "target_module": f"{target_module_position}. {target_section.get('title', '')}",
+            "note": "На Stepik ничего не отправлено. Урок переедет в другой модуль; номера уроков в исходном и "
+                    "целевом модулях обновятся. Применяется stepik_apply_push после подтверждения автора."}
 
 
 def plan_delete_lesson(client, course_id, lesson_position):
@@ -1208,11 +1243,16 @@ def plan_delete_lesson(client, course_id, lesson_position):
 
 def _apply_lesson_plan(client, folder, plan_path, plan, confirm_delete):
     course_id, lesson_id, section_id = plan["course_id"], plan["lesson_id"], plan["section_id"]
+    target_section_id = plan.get("target_section_id") or section_id
+    cross_section = plan["kind"] == "move_lesson" and target_section_id != section_id
     if plan["kind"] == "delete_lesson" and sorted(set(confirm_delete or [])) != [lesson_id]:
         raise StepikError(f"DELETE_NOT_CONFIRMED: план удаляет урок {lesson_id}. Передайте confirm_delete=[{lesson_id}], "
                           "только если автор подтвердил удаление", status=409)
     if [uid for uid, _, _ in _section_units(client, section_id)] != plan["section_units"]:
         raise StepikError("REMOTE_CHANGED: уроки модуля изменились на Stepik после плана. Постройте новый план",
+                          status=409)
+    if cross_section and [uid for uid, _, _ in _section_units(client, target_section_id)] != plan["target_section_units"]:
+        raise StepikError("REMOTE_CHANGED: уроки целевого модуля изменились на Stepik после плана. Постройте новый план",
                           status=409)
     lock = _inside(folder, ".stepik-cache.lock")
     try:
@@ -1222,9 +1262,25 @@ def _apply_lesson_plan(client, folder, plan_path, plan, confirm_delete):
     try:
         done = []
         desired = [uid for uid in plan["section_units"] if uid != plan["unit_id"]]
-        if plan["kind"] == "move_lesson":
+        if cross_section:
+            snapshot = None
+            client.put(
+                f"units/{plan['unit_id']}",
+                {"unit": {"section": target_section_id, "lesson": lesson_id, "position": plan["new_position"]}},
+            )
+            _log(folder, course_id=course_id, lesson_id=lesson_id, unit_id=plan["unit_id"], operation="move_lesson",
+                 old_section_id=section_id, new_section_id=target_section_id, new_position=plan["new_position"],
+                 result="ok")
+            done.append({"op": "move_lesson", "lesson_id": lesson_id, "section_id": target_section_id,
+                         "position": plan["new_position"]})
+            done += _fix_unit_order(client, folder, course_id, section_id, desired)
+            target_desired = list(plan["target_section_units"])
+            target_desired.insert(plan["new_position"] - 1, plan["unit_id"])
+            done += _fix_unit_order(client, folder, course_id, target_section_id, target_desired)
+        elif plan["kind"] == "move_lesson":
             desired.insert(plan["new_position"] - 1, plan["unit_id"])
             snapshot = None
+            done += _fix_unit_order(client, folder, course_id, section_id, desired)
         else:
             step_ids, sources = _remote_state(client, lesson_id)
             if _fingerprint(step_ids, sources) != plan["remote_fingerprint"]:
@@ -1245,7 +1301,7 @@ def _apply_lesson_plan(client, folder, plan_path, plan, confirm_delete):
             client.delete(f"lessons/{lesson_id}")
             _log(folder, course_id=course_id, lesson_id=lesson_id, operation="delete_lesson", result="ok")
             done.append({"op": "delete_lesson", "lesson_id": lesson_id})
-        done += _fix_unit_order(client, folder, course_id, section_id, desired)
+            done += _fix_unit_order(client, folder, course_id, section_id, desired)
         manifest = _refresh_structure(client, folder, course_id)
         plan["applied_at"] = _now().isoformat()
         plan["result"] = "ok"
@@ -1254,10 +1310,196 @@ def _apply_lesson_plan(client, folder, plan_path, plan, confirm_delete):
         return {"status": "published", "kind": plan["kind"], "lesson_id": lesson_id, "done": done,
                 **({"lesson_position": key} if key else {}),
                 **({"snapshot": str(snapshot)} if snapshot else {}),
-                "note": ("Урок перемещён; номера уроков модуля в .course.json обновлены." if plan["kind"] == "move_lesson"
+                "note": ("Урок перемещён; номера уроков в .course.json обновлены." if plan["kind"] == "move_lesson"
                          else "Урок удалён со Stepik. Шаги сохранены в snapshot, локальный файл урока остался на месте.")}
     except StepikError as exc:
         _log(folder, course_id=course_id, lesson_id=lesson_id, operation=plan["kind"], result="error", error=str(exc))
+        raise
+    finally:
+        lock.rmdir()
+
+
+# --------------------------------------------------------------------------
+# Создание, переименование и перестановка модулей (sections)
+# --------------------------------------------------------------------------
+
+def _course_sections(client, course_id):
+    """Модули курса в порядке Stepik: список словарей section."""
+    course = client.by_ids("courses", [course_id])
+    if not course:
+        raise StepikError(f"Курс {course_id} не найден", status=404)
+    section_ids = course[0].get("sections") or []
+    rows = {row["id"]: row for row in client.by_ids("sections", section_ids)} if section_ids else {}
+    return [rows[sid] for sid in section_ids if sid in rows]
+
+
+def _fix_section_order(client, folder, course_id, desired):
+    """Выставляет позиции модулей курса по списку section_id. Stepik не сдвигает соседей сам."""
+    moves = []
+    for _ in range(3):
+        sections = _course_sections(client, course_id)
+        if ([row["id"] for row in sections] == desired
+                and [row.get("position") for row in sections] == list(range(1, len(desired) + 1))):
+            return moves
+        if {row["id"] for row in sections} != set(desired):
+            raise StepikError("Модули курса на Stepik не совпадают с планом: порядок не исправлен")
+        by_id = {row["id"]: row for row in sections}
+        for number, sid in enumerate(desired, 1):
+            if by_id[sid].get("position") == number:
+                continue
+            payload = dict(by_id[sid])
+            payload["position"] = number
+            client.put(f"sections/{sid}", {"section": payload})
+            _log(folder, course_id=course_id, section_id=sid, operation="move_section",
+                 old_position=by_id[sid].get("position"), new_position=number, result="ok")
+            moves.append({"op": "move_section", "section_id": sid, "position": number})
+    raise StepikError("Порядок модулей курса на Stepik не совпал с планом после перестановки")
+
+
+def plan_create_section(client, course_id, title, position=None):
+    """План создания нового модуля (section) на Stepik. Ничего не отправляет."""
+    _check_allowed(client, course_id)
+    if not isinstance(title, str) or not title.strip():
+        raise StepikError("Название модуля не может быть пустым", status=400)
+    title = title.strip()
+    folder = _course_folder(course_id)
+    sections = _course_sections(client, course_id)
+    pos = len(sections) + 1 if position is None else position
+    if type(pos) is not int or not 1 <= pos <= len(sections) + 1:
+        raise StepikError(f"Позиция нового модуля: от 1 до {len(sections) + 1}", status=400)
+
+    plan_id = _now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
+    plans = _inside(folder, ".stepik/plans")
+    plans.mkdir(parents=True, exist_ok=True)
+    plan = {
+        "version": 1, "plan_id": plan_id, "kind": "create_section", "created_at": _now().isoformat(),
+        "course_id": course_id, "title": title, "position": pos,
+        "course_sections": [row["id"] for row in sections], "operations": [],
+    }
+    _atomic_write(_inside(plans, f"{plan_id}.json"), json.dumps(plan, ensure_ascii=False, indent=2) + "\n")
+    return {
+        "status": "planned", "plan_id": plan_id, "course_id": course_id, "kind": "create_section",
+        "title": title, "position": pos,
+        "note": "На Stepik ничего не отправлено. Применяется stepik_apply_push после подтверждения автора."
+                + (" Модуль встанет в середину курса: номера следующих модулей сдвинутся."
+                   if pos <= len(sections) else ""),
+    }
+
+
+def plan_update_section(client, course_id, module_position, title=None, new_position=None):
+    """План переименования и/или перестановки модуля (section) на Stepik. Ничего не отправляет."""
+    _check_allowed(client, course_id)
+    if title is None and new_position is None:
+        raise StepikError("Укажите title и/или new_position", status=400)
+    if title is not None:
+        if not isinstance(title, str) or not title.strip():
+            raise StepikError("Название модуля не может быть пустым", status=400)
+        title = title.strip()
+    folder = _course_folder(course_id)
+    sections = _course_sections(client, course_id)
+    section = next((row for row in sections if row.get("position") == module_position), None)
+    if section is None:
+        raise StepikError(f"В курсе {course_id} нет модуля {module_position}", status=404)
+    if new_position is not None and (type(new_position) is not int or not 1 <= new_position <= len(sections)):
+        raise StepikError(f"Новая позиция модуля: от 1 до {len(sections)}", status=400)
+
+    old_title = section.get("title", "")
+    old_pos = section["position"]
+    target_title = old_title if title is None else title
+    target_pos = old_pos if new_position is None else new_position
+    if target_title == old_title and target_pos == old_pos:
+        return {"status": "nothing_to_push", "note": f"Модуль {module_position} уже имеет такие название и позицию."}
+
+    plan_id = _now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
+    plans = _inside(folder, ".stepik/plans")
+    plans.mkdir(parents=True, exist_ok=True)
+    plan = {
+        "version": 1, "plan_id": plan_id, "kind": "update_section", "created_at": _now().isoformat(),
+        "course_id": course_id, "section_id": section["id"],
+        "old_title": old_title, "new_title": target_title,
+        "old_position": old_pos, "new_position": target_pos,
+        "course_sections": [row["id"] for row in sections], "operations": [],
+    }
+    _atomic_write(_inside(plans, f"{plan_id}.json"), json.dumps(plan, ensure_ascii=False, indent=2) + "\n")
+    return {
+        "status": "planned", "plan_id": plan_id, "course_id": course_id, "kind": "update_section",
+        "section_id": section["id"],
+        **({"rename": {"было": old_title, "станет": target_title}} if target_title != old_title else {}),
+        **({"move": {"было": old_pos, "станет": target_pos}} if target_pos != old_pos else {}),
+        "note": "На Stepik ничего не отправлено. Применяется stepik_apply_push после подтверждения автора.",
+    }
+
+
+def _apply_section_plan(client, folder, plan_path, plan):
+    course_id = plan["course_id"]
+    sections = _course_sections(client, course_id)
+    if [row["id"] for row in sections] != plan["course_sections"]:
+        raise StepikError("REMOTE_CHANGED: модули курса изменились на Stepik после плана. Постройте новый план",
+                          status=409)
+    lock = _inside(folder, ".stepik-cache.lock")
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        raise StepikError("Папка курса занята другой операцией (.stepik-cache.lock)") from None
+    try:
+        done = []
+        if plan["kind"] == "create_section":
+            created = client.post(
+                "sections",
+                {"section": {"course": course_id, "title": plan["title"], "position": plan["position"]}},
+            )
+            rows = created.get("sections") or []
+            if not rows or not rows[0].get("id"):
+                raise StepikError("Stepik не вернул id созданного модуля")
+            section_id = rows[0]["id"]
+            _log(folder, course_id=course_id, section_id=section_id, operation="create_section",
+                 title=plan["title"], position=plan["position"], result="ok")
+            done.append({"op": "create_section", "section_id": section_id, "title": plan["title"],
+                         "position": plan["position"]})
+            desired = list(plan["course_sections"])
+            desired.insert(plan["position"] - 1, section_id)
+            done += _fix_section_order(client, folder, course_id, desired)
+            final_title = plan["title"]
+        else:
+            section_id = plan["section_id"]
+            current = next((row for row in sections if row["id"] == section_id), None)
+            if current is None:
+                raise StepikError(f"Модуль {section_id} не найден на Stepik", status=404)
+            if plan["new_title"] != plan["old_title"]:
+                if current.get("title", "") != plan["old_title"]:
+                    raise StepikError("REMOTE_CHANGED: название модуля на Stepik изменилось после плана", status=409)
+                payload = dict(current)
+                payload["title"] = plan["new_title"]
+                client.put(f"sections/{section_id}", {"section": payload})
+                _log(folder, course_id=course_id, section_id=section_id, operation="rename_section",
+                     old_title=plan["old_title"], new_title=plan["new_title"], result="ok")
+                done.append({"op": "rename_section", "section_id": section_id, "title": plan["new_title"]})
+            if plan["new_position"] != plan["old_position"]:
+                desired = [sid for sid in plan["course_sections"] if sid != section_id]
+                desired.insert(plan["new_position"] - 1, section_id)
+                done += _fix_section_order(client, folder, course_id, desired)
+            final_title = plan["new_title"]
+
+        manifest = _refresh_structure(client, folder, course_id)
+        for module in manifest["modules"]:
+            if module["section_id"] == section_id:
+                _inside(folder, module["path"]).mkdir(exist_ok=True)
+                final_pos = module["position"]
+                break
+        else:
+            final_pos = plan.get("new_position") or plan.get("position")
+
+        plan["applied_at"] = _now().isoformat()
+        plan["result"] = "ok"
+        plan["section_id"] = section_id
+        _atomic_write(plan_path, json.dumps(plan, ensure_ascii=False, indent=2) + "\n", replace=True)
+        return {
+            "status": "published", "kind": plan["kind"], "section_id": section_id,
+            "title": final_title, "position": final_pos, "done": done,
+            "note": "Структура модулей на Stepik и локальный .course.json обновлены.",
+        }
+    except StepikError as exc:
+        _log(folder, course_id=course_id, operation=plan["kind"], result="error", error=str(exc))
         raise
     finally:
         lock.rmdir()

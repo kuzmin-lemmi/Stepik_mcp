@@ -22,7 +22,7 @@ Do not fetch the same lesson again or print the whole lesson in chat after savin
 Read only the relevant steps when the task permits; read the full lesson for a full review.
 Fetch comments, statistics, submissions and reviews only when explicitly requested.
 Do not call stepik_lesson_bundle by default.
-Publish only via stepik_plan_push, then show the diff and call stepik_apply_push after explicit author approval.
+Publish via stepik_plan_push -> stepik_apply_push: if the author already explicitly asked to publish and there are no confirm_steps/confirm_delete, apply immediately without asking a second time; otherwise show the diff and wait for approval.
 Preserve step IDs and metadata when editing. Never overwrite local work from Stepik.
 Task settings live in the ```yaml stepik block at the end of a step; edit values, keep the fence and type.
 Lessons downloaded by an older server version: run stepik_upgrade_lesson before editing.
@@ -83,8 +83,9 @@ concrete dependency (what the learner already knows, names used earlier).
    the YAML block) so that stepik_plan_push runs it on the tests. Re-check the changed
    steps against the rules afterwards.
 3. PUBLISH: optionally show stepik_preview_lesson or stage the lesson in a test course
-   (stepik_stage_lesson). Then stepik_plan_push, show the diff and warnings to the author,
-   and call stepik_apply_push only after an explicit yes.
+   (stepik_stage_lesson). Then stepik_plan_push: if the author already explicitly asked to publish
+   and there are no confirm_steps/confirm_delete, call stepik_apply_push immediately without asking
+   a second time; otherwise show the diff and warnings and wait for an explicit yes.
 4. HANDOFF: at the end of a session write sessions/YYYY-MM-DD-handoff.md from
    sessions/HANDOFF_TEMPLATE.md so the next session can continue without this chat.
 
