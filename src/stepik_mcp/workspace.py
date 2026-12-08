@@ -706,7 +706,8 @@ def cache_course_text_lessons(client, course_id):
 # Поля описания курса Stepik -> заголовки в COURSE_INFO.md.
 COURSE_TEXT_FIELDS = [
     ("summary", "Кратко"), ("description", "Описание"), ("target_audience", "Для кого"),
-    ("requirements", "Начальные требования"), ("course_format", "Формат"), ("workload", "Нагрузка"),
+    ("requirements", "Начальные требования"), ("learning_format", "Как проходит обучение"),
+    ("course_format", "Формат"), ("workload", "Нагрузка"),
 ]
 
 
@@ -719,16 +720,24 @@ def _course_info(client, course):
         users = {user["id"]: user for user in client.by_ids("users", authors)}
         names = [users.get(uid, {}).get("full_name") or f"id {uid}" for uid in authors]
         lines.append(f"- Авторы: {', '.join(names)}")
-    for key, label in (("language", "Язык"), ("cover", "Обложка"), ("is_public", "Публичный")):
+    for key, label in (
+        ("language", "Язык"), ("difficulty", "Сложность"), ("cover", "Обложка"),
+        ("intro", "Промо-видео"), ("preview_lesson", "Демо-урок"), ("is_public", "Публичный"),
+    ):
         if course.get(key) not in (None, ""):
             lines.append(f"- {label}: {course[key]}")
     for key, label in COURSE_TEXT_FIELDS:
         value = course.get(key)
         if isinstance(value, str) and value.strip():
             lines += ["", f"## {label}", "", html_to_md(value) if "<" in value else value.strip()]
-    skills = course.get("acquired_skills") or []
-    if skills:
-        lines += ["", "## Чему научитесь", ""] + [f"- {skill}" for skill in skills]
+    for key, heading in (
+        ("acquired_skills", "Чему научитесь"),
+        ("acquired_assets", "Что вы получите"),
+        ("content_details", "Детали контента"),
+    ):
+        items = course.get(key) or []
+        if items:
+            lines += ["", f"## {heading}", ""] + [f"- {item}" for item in items]
     return "\n".join(lines) + "\n"
 
 

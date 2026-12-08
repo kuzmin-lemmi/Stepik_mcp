@@ -15,8 +15,8 @@ import re
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
-from . import (coursemap, learners, lessoncheck, lessontools, moderation, publish, refresh, roundtrip,
-               setupcheck, staging, versions)
+from . import (competitors, coursemap, learners, lessoncheck, lessontools, moderation, promo, publish, refresh,
+               roundtrip, setupcheck, staging, versions)
 from . import workspace as sw
 from .analytics import render_lesson_bundle, render_lesson_stats, render_step_stats
 from .client import StepikClient, StepikError
@@ -580,12 +580,14 @@ def stepik_plan_delete_lesson(course_id: int, lesson_position: str) -> str:
 @mcp.tool(
     description="Публикует на Stepik план из stepik_plan_push, stepik_rollback_lesson, "
     "stepik_plan_create_lesson, stepik_plan_move_lesson, stepik_plan_delete_lesson, "
-    "stepik_plan_create_section или stepik_plan_update_section: загружает картинки, меняет, добавляет или восстанавливает шаги, создаёт, переименовывает, переставляет и удаляет уроки и модули. Если автор уже явно попросил "
+    "stepik_plan_create_section, stepik_plan_update_section или stepik_plan_update_course: загружает картинки "
+    "и обложку, меняет, добавляет или восстанавливает шаги, создаёт, переименовывает, переставляет и удаляет "
+    "уроки и модули, обновляет промостраницу курса. Если автор уже явно попросил "
     "опубликовать и в плане нет confirm_steps/confirm_delete — вызывай сразу после stepik_plan_* без повторного "
     "подтверждения; иначе — после показа diff и подтверждения автора. confirm_steps — step_id из плана, которые уже решали ученики; передавайте их, только "
     "если автор согласился изменить именно эти шаги. confirm_delete — ровно те step_id, которые план удаляет; "
-    "передавайте их, только если автор подтвердил удаление (для удаления урока — [lesson_id]). Перед записью проверяет, что файл и урок на Stepik не "
-    "менялись, и сохраняет снимок урока в snapshots/.",
+    "передавайте их, только если автор подтвердил удаление (для удаления урока — [lesson_id]). Перед записью проверяет, что файл и урок/курс на Stepik не "
+    "менялись, и сохраняет снимок в snapshots/.",
     annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False,
                                 open_world_hint=True),
 )
@@ -708,6 +710,137 @@ def stepik_lesson_bundle(
         max_submissions,
         course_id,
     )
+
+
+@mcp.tool(
+    description="Текущее состояние промостраницы курса на Stepik: название, краткое и полное описание, целевая "
+    "аудитория, требования, формат обучения, списки навыков и преимуществ, сложность, нагрузка, обложка, "
+    "демо-урок, теги, права actions и проверка полноты заполнения. Только GET.",
+    annotations=READ_ONLY,
+)
+def stepik_course_promo(course_id: int) -> str:
+    return _run(lambda: json.dumps(promo.get_course_promo(CLIENT, course_id), ensure_ascii=False, indent=2))
+
+
+@mcp.tool(
+    description="План обновления промостраницы курса на Stepik (PUT courses/<id> и опционально обложка в "
+    "course-images/<id>). Ничего не отправляет, строит diff и возвращает plan_id для stepik_apply_push. "
+    "Можно передать локальный файл промостраницы from_file (от папки курса, например «COURSE_PROMO.md») "
+    "и/или отдельные поля (явные аргументы перекрывают файл). Для description, requirements и learning_format "
+    "Markdown без HTML-тегов автоматически переводится в HTML. Только для курсов из ALLOWED_WRITE_COURSES.",
+    annotations=READ_ONLY,
+)
+def stepik_plan_update_course(
+    course_id: int,
+    from_file: str | None = None,
+    title: str | None = None,
+    title_en: str | None = None,
+    language: str | None = None,
+    summary: str | None = None,
+    description: str | None = None,
+    target_audience: str | None = None,
+    requirements: str | None = None,
+    learning_format: str | None = None,
+    course_format: str | None = None,
+    workload: str | None = None,
+    difficulty: str | None = None,
+    acquired_skills: list[str] | None = None,
+    acquired_assets: list[str] | None = None,
+    content_details: list[str] | None = None,
+    intro: str | None = None,
+    preview_lesson: int | None = None,
+    certificate: str | None = None,
+    is_certificate_auto_issued: bool | None = None,
+    certificate_regular_threshold: int | None = None,
+    certificate_distinction_threshold: int | None = None,
+    is_certificate_with_score: bool | None = None,
+    tags: list[int] | None = None,
+    cover_path: str | None = None,
+) -> str:
+    return _run(lambda: json.dumps(
+        promo.plan_update_course(
+            CLIENT, course_id, from_file=from_file, cover_path=cover_path,
+            title=title, title_en=title_en, language=language, summary=summary,
+            description=description, target_audience=target_audience,
+            requirements=requirements, learning_format=learning_format,
+            course_format=course_format, workload=workload, difficulty=difficulty,
+            acquired_skills=acquired_skills, acquired_assets=acquired_assets,
+            content_details=content_details, intro=intro, preview_lesson=preview_lesson,
+            certificate=certificate, is_certificate_auto_issued=is_certificate_auto_issued,
+            certificate_regular_threshold=certificate_regular_threshold,
+            certificate_distinction_threshold=certificate_distinction_threshold,
+            is_certificate_with_score=is_certificate_with_score, tags=tags,
+        ),
+        ensure_ascii=False, indent=2,
+    ))
+
+
+@mcp.tool(
+    description="Поиск курсов конкурентов на Stepik по ключевому слову и фильтрам (is_paid, language, "
+    "with_certificate, tag). Возвращает сводку по нише (медианная цена, средний рейтинг, число учеников) и "
+    "список курсов с ценой, скидкой, рейтингом, числом отзывов, учеников, сертификатов, задач и позицией в "
+    "каталоге. sort_by: learners | rating | price | updated | catalog. Только GET.",
+    annotations=READ_ONLY,
+)
+def stepik_search_courses(
+    query: str,
+    is_paid: bool | None = None,
+    language: str = "ru",
+    with_certificate: bool | None = None,
+    tag: int | None = None,
+    limit: int = 15,
+    sort_by: str = "learners",
+    include_catalog_rank: bool = True,
+) -> str:
+    return _run(lambda: json.dumps(
+        competitors.search_courses(
+            CLIENT, query, is_paid=is_paid, language=language,
+            with_certificate=with_certificate, tag=tag, limit=limit,
+            sort_by=sort_by, include_catalog_rank=include_catalog_rank,
+        ),
+        ensure_ascii=False, indent=2,
+    ))
+
+
+@mcp.tool(
+    description="Сравнительный разбор до 10 курсов конкурентов по ID или ссылкам Stepik: цены и промокоды, "
+    "рейтинги и распределение оценок (1–5★), ученики и сертификаты, объём уроков/тестов/задач, профили "
+    "авторов, полнота и тексты промостраницы (include_promo=True) и программа модулей/уроков с открытыми "
+    "демо-уроками и просмотрами (include_syllabus=True). Только GET.",
+    annotations=READ_ONLY,
+)
+def stepik_compare_courses(
+    course_ids: list[int | str],
+    include_syllabus: bool = True,
+    include_promo: bool = True,
+) -> str:
+    return _run(lambda: json.dumps(
+        competitors.compare_courses(
+            CLIENT, course_ids, include_syllabus=include_syllabus, include_promo=include_promo,
+        ),
+        ensure_ascii=False, indent=2,
+    ))
+
+
+@mcp.tool(
+    description="Сбор обезличенных отзывов конкурентов (по умолчанию критических 1–3★) по одному или "
+    "нескольким курсам (ID или ссылки Stepik) с распределением оценок и группировкой частых жалоб "
+    "(устарелость, практика, объяснения, баги, поддержка, цена). Только GET.",
+    annotations=READ_ONLY,
+)
+def stepik_competitor_reviews(
+    course_ids: list[int | str],
+    min_score: int = 1,
+    max_score: int = 3,
+    max_per_course: int = 30,
+) -> str:
+    return _run(lambda: json.dumps(
+        competitors.competitor_reviews(
+            CLIENT, course_ids, min_score=min_score, max_score=max_score,
+            max_per_course=max_per_course,
+        ),
+        ensure_ascii=False, indent=2,
+    ))
 
 
 # --------------------------------------------------------------------------

@@ -127,8 +127,8 @@ class StepikClient:
         data = json.dumps(payload).encode()
         return self._request(f"{self.base_url}/api/{endpoint}", endpoint, "PUT", data, "application/json")
 
-    def upload(self, endpoint, fields, filename, content, mime):
-        """multipart/form-data: обычные поля и один файл в поле file."""
+    def upload(self, endpoint, fields, filename, content, mime, method="POST", file_field="file"):
+        """multipart/form-data: обычные поля и один файл в поле file_field."""
         boundary = "stepik-" + uuid.uuid4().hex
         parts = []
         for name, value in fields.items():
@@ -137,12 +137,12 @@ class StepikClient:
             )
         safe_name = re.sub(r'["\r\n]', "_", filename)
         parts.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{safe_name}"\r\n'
             f"Content-Type: {mime}\r\n\r\n".encode() + content + b"\r\n"
         )
         parts.append(f"--{boundary}--\r\n".encode())
         return self._request(
-            f"{self.base_url}/api/{endpoint}", endpoint, "POST", b"".join(parts),
+            f"{self.base_url}/api/{endpoint}", endpoint, method, b"".join(parts),
             f"multipart/form-data; boundary={boundary}",
         )
 

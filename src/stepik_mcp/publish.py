@@ -779,15 +779,22 @@ def apply_push(client, course_id, plan_id, confirm_steps=None, confirm_delete=No
     _check_allowed(client, course_id)
     if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", plan_id or ""):
         raise StepikError("Некорректный plan_id", status=400)
-    folder = _course_folder(course_id)
+    folder = _inside(workspace_root(), f"course-{course_id}")
     plan_path = _inside(folder, f".stepik/plans/{plan_id}.json")
     if not plan_path.is_file():
+        if not _inside(folder, ".course.json").is_file():
+            raise StepikError("Папка курса не создана: сначала скачайте урок через stepik_cache_lesson", status=404)
         raise StepikError("План не найден. Сначала вызовите stepik_plan_push", status=404)
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     if plan.get("applied_at"):
         raise StepikError("План уже применён. Для новых правок постройте новый план", status=409)
     if plan["course_id"] != course_id:
         raise StepikError("План относится к другому курсу", status=400)
+    if plan.get("kind") == "update_course":
+        from . import promo
+        return promo.apply_update_course(client, folder, plan_path, plan)
+    if not _inside(folder, ".course.json").is_file():
+        raise StepikError("Папка курса не создана: сначала скачайте урок через stepik_cache_lesson", status=404)
     if plan.get("kind") == "create_lesson":
         return _apply_create_lesson(client, folder, plan_path, plan)
     if plan.get("kind") in ("move_lesson", "delete_lesson"):
