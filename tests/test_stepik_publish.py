@@ -688,8 +688,11 @@ class PublishTests(unittest.TestCase):
 
     def test_rollback_restores_cost(self):
         self.edit("type: string\ncost: 1\n", "type: string\ncost: 5\n")
-        publish.apply_push(self.client, 1, publish.plan_push(self.client, 1, "1.1")["plan_id"])
+        applied = publish.apply_push(self.client, 1, publish.plan_push(self.client, 1, "1.1")["plan_id"])
         self.assertEqual(self.remote(12)["cost"], 5)
+        # Снимок до публикации: последний снимок в ту же секунду выбирается по суффиксу plan_id,
+        # поэтому для проверки «восстанавливать нечего» берём снимок по имени.
+        snapshot = Path(applied["snapshot"]).name
         plan = publish.plan_rollback(self.client, 1, "1.1")
         self.assertEqual(plan["changes"][0]["status"], "RESTORE")
         self.assertEqual(plan["changes"][0]["поля"], ["cost"])
@@ -699,7 +702,7 @@ class PublishTests(unittest.TestCase):
         self.assertIn("+cost: 1", diff)
         self.assertEqual(publish.apply_push(self.client, 1, plan["plan_id"])["status"], "published")
         self.assertEqual(self.remote(12)["cost"], 1)
-        self.assertEqual(publish.plan_rollback(self.client, 1, "1.1")["status"], "nothing_to_restore")
+        self.assertEqual(publish.plan_rollback(self.client, 1, "1.1", snapshot)["status"], "nothing_to_restore")
 
 
 class ServerRegistrationTests(unittest.TestCase):
