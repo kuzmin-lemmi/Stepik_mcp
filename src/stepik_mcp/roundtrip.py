@@ -36,6 +36,9 @@ def check_sources(sources):
                 raise ValueError("файл урока разобран не так, как записан")
             rebuilt = steps.build_block(block, entries[0]["body"])
             diff = steps.changed_paths(block, rebuilt)
+            if kind != "text" and isinstance(source.get("cost"), int) and not isinstance(source.get("cost"), bool):
+                if steps.read_cost(entries[0]["body"]) != source["cost"]:
+                    diff.append(steps.COST_KEY)
         except Exception as exc:  # отчёт должен назвать шаг, а не упасть на первом
             diff = [f"{type(exc).__name__}: {exc}"]
         if diff:

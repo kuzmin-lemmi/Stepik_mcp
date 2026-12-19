@@ -109,6 +109,38 @@ class EditTests(unittest.TestCase):
         self.assertEqual(changed["source"]["columns"], [{"name": "d"}])
 
 
+class CostYamlTests(unittest.TestCase):
+    def test_cost_is_shown_since_format_7_and_build_keeps_block(self):
+        source = {**CHOICE, "cost": 5}
+        body = steps.to_markdown(source)
+        self.assertIn("```yaml stepik\ntype: choice\ncost: 5\nshow: 3\n", body)
+        self.assertEqual(steps.read_cost(body), 5)
+        self.assertEqual(steps.build_block(CHOICE["block"], body), CHOICE["block"])
+        self.assertNotIn("cost:", steps.to_markdown(source, fmt=6))
+        self.assertIs(steps.read_cost(steps.to_markdown(CHOICE)), steps.MISSING)
+        self.assertIs(steps.read_cost(steps.to_markdown({"block": CHOICE["block"]})), steps.MISSING)
+
+    def test_default_cost_is_one_in_new_task(self):
+        block, cost = steps.new_block("Условие\n\n```yaml stepik\ntype: string\nanswer: hi\n```\n")
+        self.assertEqual((block["name"], cost), ("string", 1))
+        block, cost = steps.new_block("Условие\n\n```yaml stepik\ntype: string\ncost: 7\nanswer: hi\n```\n")
+        self.assertEqual((block["name"], cost), ("string", 7))
+        self.assertNotIn("cost", block)
+        self.assertNotIn("cost", block["source"])
+
+    def test_cost_must_be_integer_in_range(self):
+        body = steps.to_markdown(CHOICE)
+        for bad in ("-1", "1.5", "abc", "true", '"5"', "10001"):
+            with self.subTest(bad), self.assertRaisesRegex(StepikError, "cost"):
+                steps.build_block(CHOICE["block"], body.replace("type: choice\n", f"type: choice\ncost: {bad}\n"))
+        for bad in ("-1", "abc", "10001"):
+            with self.subTest(new=bad), self.assertRaisesRegex(StepikError, "cost"):
+                steps.new_block(f"Условие\n\n```yaml stepik\ntype: string\ncost: {bad}\nanswer: hi\n```\n")
+        # 0 баллов допустим: у неоцениваемых заданий стоимость может быть нулевой.
+        block, cost = steps.new_block("Условие\n\n```yaml stepik\ntype: string\ncost: 0\nanswer: hi\n```\n")
+        self.assertEqual((block["name"], cost), ("string", 0))
+
+
 class TemplatesTests(unittest.TestCase):
     def test_parse_and_serialize(self):
         data = "::julia\n\n\n::python3\n::header\nh\n::code\nc\n"

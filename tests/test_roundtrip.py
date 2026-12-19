@@ -26,6 +26,16 @@ class RoundTripReportTests(unittest.TestCase):
             report = roundtrip.check_sources([{"id": 3, "block": {"name": "text", "text": ""}}])
         self.assertIn("не закрыт блок кода", report["failures"][0]["fields"][0])
 
+    def test_cost_roundtrips_and_mismatch_is_reported(self):
+        sourced = {**CHOICE, "cost": 5}
+        report = roundtrip.check_sources([sourced])
+        self.assertEqual((report["passed"], report["failed"]), (1, 0))
+        body = steps.to_markdown(sourced).replace("cost: 5\n", "cost: 7\n")
+        with patch.object(steps, "to_markdown", lambda source, fmt=None: body):
+            report = roundtrip.check_sources([sourced])
+        self.assertEqual((report["passed"], report["failed"]), (0, 1))
+        self.assertEqual(report["failures"][0]["fields"], ["cost"])
+
     def test_course_walk_uses_only_reads(self):
         class Client:
             def by_ids(self, endpoint, ids):

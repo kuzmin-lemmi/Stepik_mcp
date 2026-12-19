@@ -117,6 +117,8 @@ class PublishTests(unittest.TestCase):
             return {"lessons": [self.data["lessons"][0]]}
         row = self.remote(int(endpoint.rsplit("/", 1)[1]))
         row["block"] = payload["stepSource"]["block"]
+        if "cost" in payload["stepSource"]:
+            row["cost"] = payload["stepSource"]["cost"]
         if payload["stepSource"].get("position") not in (None, row.get("position")):
             row["position"] = payload["stepSource"]["position"]
             order = self.data["lessons"][0]["steps"]
@@ -227,7 +229,8 @@ class PublishTests(unittest.TestCase):
         self.edit("Theory\n", "Theory\n\n<!-- new_step -->\n## Тест\n\nСколько будет 2+2?\n\n"
                   "```yaml stepik\ntype: choice\noptions:\n- text: '4'\n  correct: true\n- text: '5'\n```\n")
         plan = publish.plan_push(self.client, 1, "1.1")
-        self.assertEqual(plan["changes"][0], {"step": "новый, позиция 2", "status": "NEW", "type": "choice"})
+        self.assertEqual(plan["changes"][0], {"step": "новый, позиция 2", "status": "NEW", "type": "choice",
+                                              "стоимость": 1})
         publish.apply_push(self.client, 1, plan["plan_id"])
         created = self.client.post.call_args.args[1]["stepSource"]
         self.assertEqual((created["position"], created["cost"], created["block"]["name"]), (2, 1, "choice"))
@@ -245,11 +248,12 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(result["status"], "nothing_to_push")
         self.assertIn("хотя бы два варианта", result["skipped"][0]["reason"])
 
-    def add_code_step(self, solution_code):
+    def add_code_step(self, solution_code, cost=None):
         (self.lesson.parent / "solutions").mkdir(exist_ok=True)
         (self.lesson.parent / "solutions" / "sum.py").write_text(solution_code, encoding="utf-8")
+        cost_line = f"cost: {cost}\n" if cost is not None else ""
         self.edit("Theory\n", "Theory\n\n<!-- new_step -->\nСложите два числа.\n\n```yaml stepik\ntype: code\n"
-                  "templates:\n  python3: ''\ntests:\n- input: \"1 2\\n\"\n  output: \"3\\n\"\n"
+                  f"{cost_line}templates:\n  python3: ''\ntests:\n- input: \"1 2\\n\"\n  output: \"3\\n\"\n"
                   "- input: \"5 5\\n\"\n  output: \"10\\n\"\nsolution: solutions/sum.py\n```\n")
 
     def test_code_step_with_passing_solution(self):
@@ -601,6 +605,101 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(result["done"], [{"op": "create", "position": 1, "type": "text", "step_id": 99}])
         self.assertEqual(result["failed"], {"op": "update", "step_id": 11})
         self.assertIn("<!-- step_id: 99 -->", self.lesson.read_text(encoding="utf-8"))
+
+
+    def test_code_step_cost_is_published(self):
+        self.add_code_step("a, b = map(int, input().split())\nprint(a + b)\n", cost=10)
+        plan = publish.plan_push(self.client, 1, "1.1")
+        self.assertEqual(plan["changes"][0]["стоимость"], 10)
+        self.assertEqual(plan["changes"][0]["решение"]["status"], "passed")
+        publish.apply_push(self.client, 1, plan["plan_id"])
+        created = self.client.post.call_args.args[1]["stepSource"]
+        self.assertEqual((created["cost"], created["block"]["name"]), (10, "code"))
+        self.assertEqual(publish.plan_push(self.client, 1, "1.1")["status"], "nothing_to_push")
+
+    def test_task_cost_change_is_planned_and_published(self):
+        self.assertIn("type: string\ncost: 1\n", self.lesson.read_text(encoding="utf-8"))
+        self.edit("type: string\ncost: 1\n", "type: string\ncost: 5\n")
+        plan = publish.plan_push(self.client, 1, "1.1")
+        self.assertEqual(plan["changes"], [{"step": "step_id 12, позиция 2", "status": "MODIFIED",
+                                            "type": "string", "поля": ["cost"]}])
+        self.assertNotIn("confirm_steps", plan)
+        diff = Path(plan["diff_path"]).read_text(encoding="utf-8")
+        self.assertIn("-cost: 1", diff)
+        self.assertIn("+cost: 5", diff)
+        self.assert_no_writes()
+        result = publish.apply_push(self.client, 1, plan["plan_id"])
+        self.assertEqual(result["status"], "published")
+        sent = self.client.put.call_args.args[1]["stepSource"]
+        self.assertEqual((sent["cost"], sent["block"]["source"]["pattern"]), (5, "42"))
+        self.assertEqual(self.remote(12)["cost"], 5)
+        self.assertEqual(publish.plan_push(self.client, 1, "1.1")["status"], "nothing_to_push")
+
+    def test_cost_change_on_solved_task_needs_consent(self):
+        self.remote(12)["passed_by"] = 2
+        self.edit("type: string\ncost: 1\n", "type: string\ncost: 5\n")
+        plan = publish.plan_push(self.client, 1, "1.1")
+        self.assertEqual(plan["confirm_steps"], [12])
+        with self.assertRaisesRegex(StepikError, "LEARNER_IMPACT"):
+            publish.apply_push(self.client, 1, plan["plan_id"])
+        self.assert_no_writes()
+        publish.apply_push(self.client, 1, plan["plan_id"], confirm_steps=[12])
+        self.assertEqual(self.remote(12)["cost"], 5)
+
+    def test_invalid_cost_is_not_planned(self):
+        self.edit("type: string\ncost: 1\n", "type: string\ncost: -1\n")
+        result = publish.plan_push(self.client, 1, "1.1")
+        self.assertEqual(result["status"], "nothing_to_push")
+        self.assertIn("cost", result["skipped"][0]["reason"])
+        self.edit("type: string\ncost: -1\n", "type: string\ncost: 1\n")
+        self.edit("Theory\n", "Theory\n\n<!-- new_step -->\nQ\n\n```yaml stepik\ntype: string\ncost: 1.5\n"
+                  "answer: '1'\n```\n")
+        result = publish.plan_push(self.client, 1, "1.1")
+        self.assertEqual(result["status"], "nothing_to_push")
+        self.assertIn("целое число", result["skipped"][0]["reason"])
+        self.assert_no_writes()
+
+    def test_remote_cost_change_wins_over_stale_local_yaml(self):
+        self.remote(12)["cost"] = 5
+        self.assertEqual(publish.plan_push(self.client, 1, "1.1")["status"], "nothing_to_push")
+        # В файле остался cost: 1 из старой копии, но его не правили: публикуем текст, сохраняя 5 баллов.
+        self.edit("Question", "Question edited")
+        plan = publish.plan_push(self.client, 1, "1.1")
+        self.assertEqual(plan["changes"][0]["поля"], ["text"])
+        publish.apply_push(self.client, 1, plan["plan_id"])
+        sent = self.client.put.call_args.args[1]["stepSource"]
+        self.assertEqual((sent["cost"], self.remote(12)["cost"]), (5, 5))
+
+    def test_cost_changed_both_locally_and_on_stepik_is_skipped(self):
+        self.remote(12)["cost"] = 3
+        self.edit("type: string\ncost: 1\n", "type: string\ncost: 5\n")
+        result = publish.plan_push(self.client, 1, "1.1")
+        self.assertEqual(result["status"], "nothing_to_push")
+        self.assertIn("стоимость изменена и локально, и на Stepik", result["skipped"][0]["reason"])
+        self.assert_no_writes()
+
+    def test_cost_changed_on_stepik_after_plan_blocks_apply(self):
+        self.edit("type: string\ncost: 1\n", "type: string\ncost: 5\n")
+        plan = publish.plan_push(self.client, 1, "1.1")
+        self.remote(12)["cost"] = 7
+        with self.assertRaisesRegex(StepikError, "REMOTE_CHANGED"):
+            publish.apply_push(self.client, 1, plan["plan_id"])
+        self.assert_no_writes()
+
+    def test_rollback_restores_cost(self):
+        self.edit("type: string\ncost: 1\n", "type: string\ncost: 5\n")
+        publish.apply_push(self.client, 1, publish.plan_push(self.client, 1, "1.1")["plan_id"])
+        self.assertEqual(self.remote(12)["cost"], 5)
+        plan = publish.plan_rollback(self.client, 1, "1.1")
+        self.assertEqual(plan["changes"][0]["status"], "RESTORE")
+        self.assertEqual(plan["changes"][0]["поля"], ["cost"])
+        self.assertNotIn("confirm_steps", plan)
+        diff = Path(plan["diff_path"]).read_text(encoding="utf-8")
+        self.assertIn("-cost: 5", diff)
+        self.assertIn("+cost: 1", diff)
+        self.assertEqual(publish.apply_push(self.client, 1, plan["plan_id"])["status"], "published")
+        self.assertEqual(self.remote(12)["cost"], 1)
+        self.assertEqual(publish.plan_rollback(self.client, 1, "1.1")["status"], "nothing_to_restore")
 
 
 class ServerRegistrationTests(unittest.TestCase):

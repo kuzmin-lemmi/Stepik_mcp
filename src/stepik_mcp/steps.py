@@ -253,6 +253,14 @@ def has_schema(kind):
 # Ключи YAML, которые нужны только локально и на Stepik не отправляются.
 LOCAL_KEYS = ("solution",)
 
+# Стоимость задания (баллы) — поле step-source рядом с block, не внутри блока.
+# С формата 7 она показывается в YAML-блоке задания ключом cost; без него
+# стоимость шага не меняется. У нового задания по умолчанию 1 балл.
+COST_KEY = "cost"
+COST_FORMAT = 7
+COST_DEFAULT = 1
+COST_MIN, COST_MAX = 0, 10000
+
 # Флажок Stepik по умолчанию: checker сравнивает ответ с выводом теста без пробелов по краям.
 DEFAULT_CODE_CHECKER = (
     "# This is a sample Code Challenge\n# Learn more: https://stepik.org/lesson/9172\n"
@@ -445,10 +453,34 @@ def to_markdown(source, fmt=FORMAT):
     kind = block.get("name", "unknown")
     if kind == "text":
         return condition
-    text = dump_yaml({"type": kind, **settings(block)})
+    data = {"type": kind}
+    cost = source.get(COST_KEY)
+    if fmt >= COST_FORMAT and isinstance(cost, int) and not isinstance(cost, bool):
+        data[COST_KEY] = cost
+    data.update(settings(block))
+    text = dump_yaml(data)
     fence = code_fence(text)
     yaml_block = f"{fence}yaml stepik\n{text}{fence}"
     return f"{condition}\n\n{yaml_block}" if condition else yaml_block
+
+
+def check_cost(value):
+    """Стоимость задания: целое число баллов от 0 до 10000."""
+    if isinstance(value, bool) or not isinstance(value, int) or not COST_MIN <= value <= COST_MAX:
+        raise StepikError(f"{COST_KEY}: ожидается целое число от {COST_MIN} до {COST_MAX} (баллы за задание), "
+                          f"получено «{value}»", status=400)
+    return value
+
+
+def read_cost(body):
+    """Стоимость задания из YAML-блока тела шага; MISSING — ключа cost в теле нет."""
+    yaml_text = split_body(body)[1]
+    if yaml_text is None:
+        return MISSING
+    data = load_yaml(yaml_text)
+    if COST_KEY not in data:
+        return MISSING
+    return check_cost(data[COST_KEY])
 
 
 def split_body(body):
@@ -486,6 +518,8 @@ def build_block(base_block, body):
         data.pop(key, None)
     if data.pop("type", None) != kind:
         raise StepikError(f"Тип шага в YAML должен быть {kind}: менять тип нельзя", status=400)
+    if COST_KEY in data:
+        check_cost(data.pop(COST_KEY))  # стоимость хранится рядом с блоком, здесь только проверяем
     fields = spec(kind)
     unknown = set(data) - {field.name for field in fields}
     if unknown:
@@ -510,14 +544,16 @@ def local_settings(body):
 
 
 def new_block(body):
-    """Блок для нового задания: значения по умолчанию плюс поля из YAML."""
+    """Блок и стоимость (cost) для нового задания: значения по умолчанию плюс поля из YAML."""
     condition, yaml_text = split_body(body)
     if yaml_text is None:
         raise StepikError("У нового задания нет YAML-блока ```yaml stepik", status=400)
     data = load_yaml(yaml_text)
     kind = data.get("type")
     base = default_block(kind)
-    merged = {**settings(base), **{key: value for key, value in data.items() if key not in LOCAL_KEYS}}
+    cost = check_cost(data[COST_KEY]) if COST_KEY in data else COST_DEFAULT
+    merged = {**settings(base), **{key: value for key, value in data.items()
+                                   if key not in LOCAL_KEYS and key != COST_KEY}}
     if kind == "choice" and "show" not in data:
         merged["show"] = len(merged.get("options") or [])
     text = dump_yaml({"type": kind, **{key: value for key, value in merged.items() if key != "type"}})
@@ -525,7 +561,7 @@ def new_block(body):
     block = build_block(base, f"{condition}\n\n{fence}yaml stepik\n{text}{fence}")
     if not condition:
         raise StepikError("У нового задания нет условия", status=400)
-    return block
+    return block, cost
 
 
 def changed_paths(old, new, prefix=""):

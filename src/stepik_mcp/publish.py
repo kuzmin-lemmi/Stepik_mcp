@@ -321,7 +321,7 @@ def _remote_state(client, lesson_id):
 
 
 def _fingerprint(step_ids, sources):
-    data = [[sid, sources[sid].get("block")] for sid in step_ids]
+    data = [[sid, sources[sid].get("block"), sources[sid].get("cost")] for sid in step_ids]
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -337,6 +337,28 @@ def _load_json(path, default):
     if not path.is_file():
         return default
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _resolve_cost(local_cost, base_cost, remote_cost):
+    """Стоимость задания для Stepik и признак конфликта правок.
+
+    local_cost — cost из YAML файла или steps.MISSING (в файле ключа нет);
+    base_cost — стоимость в исходнике на момент скачивания; remote_cost — сейчас на Stepik.
+    """
+    if local_cost is steps.MISSING:
+        return remote_cost, False
+    base_known = isinstance(base_cost, int) and not isinstance(base_cost, bool)
+    if not base_known:
+        return local_cost, False
+    if local_cost == base_cost:
+        return remote_cost, False  # локально стоимость не меняли: побеждает Stepik
+    if remote_cost != base_cost and local_cost != remote_cost:
+        return remote_cost, True  # меняли и локально, и на Stepik, причём по-разному
+    return local_cost, False
+
+
+def _cost_changed(cost, source):
+    return cost != source.get("cost")
 
 
 def _local_images(folder, lesson_path, body):
@@ -404,10 +426,11 @@ def plan_push(client, course_id, lesson_position):
             if not entry["body"]:
                 continue
             kind = "text"
+            cost = None
             extra = {}
             if steps.split_body(entry["body"])[1] is not None:
                 try:
-                    block = steps.new_block(_with_urls(entry["body"], image_shas, uploaded))
+                    block, cost = steps.new_block(_with_urls(entry["body"], image_shas, uploaded))
                     steps.validate(block)
                     kind = block["name"]
                     extra = _check_solution(folder, lesson_path, block, entry["body"])
@@ -416,9 +439,13 @@ def plan_push(client, course_id, lesson_position):
                     continue
             position = last_anchor + created + 1
             created += 1
-            operations.append({"op": "create", "position": position, "kind": kind, "markdown": entry["body"],
-                               "images": image_shas})
-            summary.append({"step": f"новый, позиция {position}", "status": "NEW", "type": kind, **extra})
+            operation = {"op": "create", "position": position, "kind": kind, "markdown": entry["body"],
+                         "images": image_shas}
+            if cost is not None:
+                operation["cost"] = cost
+            operations.append(operation)
+            summary.append({"step": f"новый, позиция {position}", "status": "NEW", "type": kind,
+                            **({"стоимость": cost} if cost is not None else {}), **extra})
             diff_parts.append(f"=== Новый шаг {kind} (позиция {position}) ===\n{entry['body']}\n")
             continue
         if sid not in sources:
@@ -450,16 +477,26 @@ def plan_push(client, course_id, lesson_position):
         local_md = _with_urls(entry["body"], image_shas, uploaded)
         if local_md == remote_md:
             continue
+        kind = source["block"].get("name")
+        where = {"step_id": sid, "position": position_of[sid], "type": kind}
+        try:
+            local_cost = steps.read_cost(entry["body"]) if kind != "text" else steps.MISSING
+        except StepikError as exc:
+            skipped.append({**where, "reason": str(exc)})
+            continue
+        if kind == "text":
+            desired_cost, cost_conflict = source.get("cost"), False
+        else:
+            desired_cost, cost_conflict = _resolve_cost(local_cost, base.get("cost"), source.get("cost"))
         if fmt >= 2:
             # Текст может отличаться без изменения сути: например, YAML нового задания
-            # короче полного (без show и checker). Сравниваем собранные блоки.
+            # короче полного (без show и checker). Сравниваем собранные блоки и стоимость.
             try:
-                if steps.build_block(base["block"], local_md) == base["block"]:
+                same_cost = kind == "text" or not _cost_changed(desired_cost, source)
+                if steps.build_block(base["block"], local_md) == base["block"] and same_cost and not cost_conflict:
                     continue
             except StepikError:
                 pass  # ошибку в YAML покажет сборка ниже
-        kind = source["block"].get("name")
-        where = {"step_id": sid, "position": position_of[sid], "type": kind}
         if base_note and _changed_after(source.get("update_date"), fetched_at):
             # Без исходника отличие может быть правкой на Stepik, а не локальной: не затираем её.
             skipped.append({**where, "reason": f"шаг изменён на Stepik ({source.get('update_date')}) после скачивания "
@@ -481,6 +518,10 @@ def plan_push(client, course_id, lesson_position):
             skipped.append({**where, "reason": "файл скачан старой версией, и вёрстка этого шага в нём искажена "
                                                "(списки, врезки, таблицы или спойлеры); скачайте урок заново и перенесите правку"})
             continue
+        if cost_conflict:
+            skipped.append({**where, "reason": "стоимость изменена и локально, и на Stepik после скачивания; "
+                                               "перенесите правку в свежую копию урока"})
+            continue
         try:
             block = steps.build_block(source["block"], local_md)
             if kind != "text":
@@ -490,10 +531,16 @@ def plan_push(client, course_id, lesson_position):
             skipped.append({**where, "reason": str(exc)})
             continue
         fields = steps.changed_paths(source["block"], block)
+        cost_changed = kind != "text" and _cost_changed(desired_cost, source)
+        if cost_changed:
+            fields = [steps.COST_KEY, *fields]
         learners = source.get("passed_by") or 0
         confirm = kind != "text" and learners > 0 and any(not path.startswith("text") for path in fields)
-        operations.append({"op": "update", "step_id": sid, "kind": kind, "markdown": entry["body"],
-                           "images": image_shas, "confirm": confirm})
+        operation = {"op": "update", "step_id": sid, "kind": kind, "markdown": entry["body"],
+                     "images": image_shas, "confirm": confirm}
+        if cost_changed:
+            operation["cost"] = desired_cost
+        operations.append(operation)
         warnings = _edit_losses(source["block"].get("text")) if "text" in fields else []
         summary.append({"step": f"step_id {sid}, позиция {position_of[sid]}", "status": "MODIFIED", "type": kind,
                         **({"поля": fields} if kind != "text" else {}),
@@ -504,7 +551,7 @@ def plan_push(client, course_id, lesson_position):
         # в YAML, остаются как на Stepik и в diff не должны выглядеть удалёнными.
         before, after = remote_md, local_md
         if kind != "text":
-            before, after = steps.to_markdown(source), steps.to_markdown({"block": block})
+            before, after = steps.to_markdown(source), steps.to_markdown({"block": block, "cost": desired_cost})
         diff = difflib.unified_diff(before.splitlines(), after.splitlines(),
                                     f"Stepik, шаг {position_of[sid]}", f"будет на Stepik, шаг {position_of[sid]}",
                                     lineterm="")
@@ -638,13 +685,21 @@ def plan_rollback(client, course_id, lesson_position, snapshot="latest"):
                               + steps.to_markdown(old) + "\n")
             continue
         current = sources[sid]
-        if current["block"] == old["block"]:
-            continue
         kind = current["block"].get("name")
         fields = steps.changed_paths(current["block"], old["block"])
+        old_cost = old.get("cost")
+        cost_restore = (kind != "text" and isinstance(old_cost, int) and not isinstance(old_cost, bool)
+                        and current.get("cost") != old_cost)
+        if cost_restore:
+            fields.append(steps.COST_KEY)
+        if current["block"] == old["block"] and not cost_restore:
+            continue
         learners = current.get("passed_by") or 0
         confirm = kind != "text" and learners > 0 and any(not field.startswith("text") for field in fields)
-        operations.append({"op": "restore", "step_id": sid, "kind": kind, "block": old["block"], "confirm": confirm})
+        operation = {"op": "restore", "step_id": sid, "kind": kind, "block": old["block"], "confirm": confirm}
+        if cost_restore:
+            operation["cost"] = old_cost
+        operations.append(operation)
         summary.append({"step": f"step_id {sid}, позиция {position_of[sid]}", "status": "RESTORE", "type": kind,
                         "поля": fields, **({"решили учеников": learners, "нужно согласие": True} if confirm else {})})
         diff = difflib.unified_diff(steps.to_markdown(current).splitlines(), steps.to_markdown(old).splitlines(),
@@ -889,6 +944,8 @@ def apply_push(client, course_id, plan_id, confirm_steps=None, confirm_delete=No
                         source["block"] = steps.build_block(source["block"], markdown)
                         if source["block"].get("name") != "text":
                             steps.validate(source["block"])
+                    if "cost" in operation:
+                        source["cost"] = operation["cost"]
                     new_hash = _block_hash(source["block"])
                     client.put(f"step-sources/{sid}", {"stepSource": source})
                     old_hash = _block_hash(sources[sid]["block"])
@@ -899,7 +956,7 @@ def apply_push(client, course_id, plan_id, confirm_steps=None, confirm_delete=No
                     elif kind == "text":
                         block = {"name": "text", "text": md_to_html(markdown)}
                     else:
-                        block = steps.new_block(markdown)
+                        block, _ = steps.new_block(markdown)
                         steps.validate(block)
                     new_hash = _block_hash(block)
                     current = {"op": operation["op"], "position": operation["position"], "type": kind}
@@ -907,7 +964,7 @@ def apply_push(client, course_id, plan_id, confirm_steps=None, confirm_delete=No
                     if operation["op"] == "recreate":
                         step["cost"] = operation.get("cost", 0)
                     elif kind != "text":
-                        step["cost"] = 1  # как у задания, созданного в редакторе Stepik
+                        step["cost"] = operation.get("cost", steps.COST_DEFAULT)
                     response = client.post("step-sources", {"stepSource": step})
                     rows = response.get("step-sources") or []
                     if not rows or not rows[0].get("id"):
