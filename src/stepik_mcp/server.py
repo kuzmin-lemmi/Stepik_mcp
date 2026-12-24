@@ -16,7 +16,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
 from . import (competitors, coursemap, learners, lessoncheck, lessontools, moderation, promo, publish, refresh,
-               roundtrip, setupcheck, staging, versions)
+               roundtrip, setupcheck, solution, staging, versions)
 from . import workspace as sw
 from .analytics import render_lesson_bundle, render_lesson_stats, render_step_stats
 from .client import StepikClient, StepikError
@@ -57,6 +57,8 @@ mcp = MCPServer(
         "сразу вызывай stepik_apply_push без повторного вопроса (итог и diff покажи в ответе). Если автор просил "
         "только правку или план без команды публиковать — покажи diff и жди «да». Для confirm_steps (шаги, которые "
         "уже решали ученики) и confirm_delete (удаление) всегда нужно явное подтверждение. "
+        "Решение задачи на код проверяй stepik_check_solution; публикация решения в комментарии — "
+        "stepik_plan_publish_solution -> показ текста автору -> подтверждение -> stepik_apply_publish_solution. "
         "stepik_cache_lesson записывает рабочий Markdown в локальную папку курсов (COURSE_WORKSPACE_ROOT). "
         "Для получения урока по номеру используй stepik_cache_lesson: ответ содержит путь, а не полный текст. "
         "Затем читай и редактируй локальный файл только в нужном объёме. Не дублируй весь урок в чате. "
@@ -627,6 +629,55 @@ def stepik_plan_delete_comments(course_id: int, text: str | None = None, contain
 )
 def stepik_apply_delete_comments(course_id: int, plan_id: str, confirm_count: int) -> str:
     return _run(lambda: json.dumps(moderation.apply_delete_comments(CLIENT, course_id, plan_id, confirm_count),
+                                   ensure_ascii=False, indent=2))
+
+
+@mcp.tool(
+    description="Локально проверить решение задачи на код по всем тестам шага (GET к Stepik, без отправки "
+    "решения и без записи). step_id — id шага-задачи (block.name=code). code — код решения, language — язык из "
+    "шаблона задачи (lua, python3, julia и т.п.; если язык один, можно не указывать). Поддерживаются Python, "
+    "Julia и Lua, если интерпретатор установлен; код выполняется в отдельном процессе во временной папке без "
+    "секретов сервера. Возвращает status, passed/total и до 3 проваленных тестов. Если у задачи свой checker, "
+    "вывод сравнивается с ожидаемым без пробелов по краям.",
+    annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True,
+                                open_world_hint=True),
+)
+def stepik_check_solution(step_id: int, code: str, language: str | None = None) -> str:
+    return _run(lambda: json.dumps(solution.check_step_solution(CLIENT, step_id, code, language),
+                                   ensure_ascii=False, indent=2))
+
+
+@mcp.tool(
+    description="План публикации решения задания во вкладку «Решения» и закрепления комментария. Ничего не "
+    "отправляет на Stepik. text — текст комментария в Markdown. Решение укажите одним способом: code (+ language "
+    "для задачи на код; решение сначала локально прогоняется на всех тестах) или submission_id (ваше уже "
+    "засчитанное решение шага). pin=True закрепит созданный комментарий. step_id — id шага-задания; course_id "
+    "можно не указывать, если шаг входит в один курс. Возвращает plan_id, confirm_sha256 и путь к плану с "
+    "полным текстом и решением. Покажите автору комментарий и решение; stepik_apply_publish_solution вызывайте "
+    "только после явного подтверждения. Только для курсов из ALLOWED_WRITE_COURSES.",
+    annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+)
+def stepik_plan_publish_solution(step_id: int, text: str, code: str | None = None,
+                                 language: str | None = None, submission_id: int | None = None,
+                                 pin: bool = True, course_id: int | None = None) -> str:
+    return _run(lambda: json.dumps(moderation.plan_publish_solution(
+        CLIENT, step_id, text, code, language, submission_id, pin, course_id), ensure_ascii=False, indent=2))
+
+
+@mcp.tool(
+    description="Публикует на Stepik решение задания по плану stepik_plan_publish_solution: отправляет новое "
+    "решение (attempt + submission) и ждёт оценки Stepik или берёт указанное засчитанное решение, публикует "
+    "комментарий во вкладке «Решения» с привязкой к решению и закрепляет его (если pin=True). confirm_sha256 — "
+    "значение из плана; передавайте только после того, как автор увидел текст комментария и решение и явно "
+    "подтвердил публикацию. Решение с оценкой не «correct» не комментируется и не закрепляется. Если комментарий "
+    "создан, но закрепление не удалось, возвращает status=partial и comment_id; повторный вызов с тем же "
+    "confirm_sha256 продолжит с закрепления, не создавая второй комментарий. Комментарий можно удалить через "
+    "stepik_plan_delete_comments. Пишет журнал и снимок созданного комментария в snapshots/.",
+    annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False,
+                                open_world_hint=True),
+)
+def stepik_apply_publish_solution(course_id: int, plan_id: str, confirm_sha256: str) -> str:
+    return _run(lambda: json.dumps(moderation.apply_publish_solution(CLIENT, course_id, plan_id, confirm_sha256),
                                    ensure_ascii=False, indent=2))
 
 

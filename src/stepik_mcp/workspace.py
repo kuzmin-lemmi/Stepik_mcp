@@ -23,6 +23,9 @@ Read only the relevant steps when the task permits; read the full lesson for a f
 Fetch comments, statistics, submissions and reviews only when explicitly requested.
 Do not call stepik_lesson_bundle by default.
 Publish via stepik_plan_push -> stepik_apply_push: if the author already explicitly asked to publish and there are no confirm_steps/confirm_delete, apply immediately without asking a second time; otherwise show the diff and wait for approval.
+To solve a code task and share a pinned solution: check the solution with stepik_check_solution, then
+stepik_plan_publish_solution, show the comment text and solution to the author, and only after an explicit yes
+call stepik_apply_publish_solution with confirm_sha256. A wrong submission is never commented or pinned.
 Preserve step IDs and metadata when editing. Never overwrite local work from Stepik.
 Task settings live in the ```yaml stepik block at the end of a step; edit values, keep the fence and type.
 Lessons downloaded by an older server version: run stepik_upgrade_lesson before editing.

@@ -156,7 +156,17 @@ step.discussion_proxy → discussion-proxies.discussions → comments по ID �
 - **Вставка юнита в середину модуля не сдвигает соседей:** `POST /api/units` с `position: 1` дал два юнита с позицией 1, новый встал вторым. `PUT /api/units/<id>` с `{"unit": {"section", "lesson", "position"}}` меняет позицию; сервер выставляет позиции всех уроков модуля явно.
 - `DELETE /api/units/<id>` и `DELETE /api/lessons/<id>` удаляют урок из модуля и сам урок; после удаления `GET lessons?ids[]=` возвращает пустой список.
 
-### 3.10. Не подтверждено
+### 3.10. Решения заданий и закрепление комментариев (проверено 2026-12-24)
+
+- Вкладка «Решения» — это отдельный discussion proxy шага: у задания в `step.discussion_threads` два элемента (`77-<step>-1` и `77-<step>-2`), у текстового шага один. Комментарий с `thread: "solutions"` требует поле `submission`, иначе `POST /api/comments` отвечает `400: Discussion in solutions thread should contain a submission.`.
+- Отправка решения: `POST /api/attempts` с `{"attempt": {"step": <step_id>}}` возвращает `attempt.id`; затем `POST /api/submissions` с `{"submission": {"attempt": <attempt_id>, "reply": {"code": "...", "language": "lua"}}}` возвращает `submission.id` со статусом `evaluation`; итоговый статус (`correct`/`wrong`) читается через `GET /api/submissions?step=<id>&user=<user_id>` или по `ids[]`. Решение в комментарий прикрепляется только со статусом `correct`.
+- `GET /api/submissions?step=<id>&user=<user_id>` отдаёт только решения этого ученика; в самом объекте submission поля `user` нет, поэтому принадлежность проверяется по этому фильтру.
+- Публикация решения: `POST /api/comments` с `{"comment": {"target": <step_id>, "parent": null, "text": "<p>…</p>", "thread": "solutions", "submission": <submission_id>}}`. В ответе комментарий с `thread: "solutions"` и `submission`.
+- Закрепление: `PUT /api/comments/<id>` с полями `target`, `parent`, `text`, `thread` и `is_pinned: true` (обычный `PUT`, отдельного `/pin` нет). В ответе `is_pinned: true`, `pinned_by`, `pinned_at`. Снятие — `is_pinned: false`. Учитель/автор курса видит `actions.pin: true`.
+- Проверено на тестовом курсе `241862`: шаг `11986805` (string, solutions-комментарий создан в step `14402006` и закреплён, затем удалён), локальная проверка эталонного Lua-решения шага `12786889` — 10/10.
+- Локальный `run_code` сравнивает stdout с ожидаемым без учёта пробелов по краям; если у задачи свой checker, это отмечается в ответе. Поддержаны Python, Julia и Lua при наличии интерпретатора.
+
+### 3.11. Не подтверждено
 
 - **Статистика задания.** Доля верных попыток — не доля решивших учеников: один человек делает несколько попыток. Для выводов об учениках нужны данные по уникальным пользователям и подтверждённый знаменатель.
 - **Оценки и реакции шагов.** Какие endpoint существуют (`step-ratings`, `step-reactions`, `step-votes`) и что значат их поля, не проверено.
