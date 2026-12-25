@@ -62,7 +62,7 @@ mcp = MCPServer(
         "stepik_cache_lesson записывает рабочий Markdown в локальную папку курсов (COURSE_WORKSPACE_ROOT). "
         "Для получения урока по номеру используй stepik_cache_lesson: ответ содержит путь, а не полный текст. "
         "Затем читай и редактируй локальный файл только в нужном объёме. Не дублируй весь урок в чате. "
-        "Для структуры курса используй stepik_course_outline; stepik_lesson нужен для явного вывода текста в чат. "
+        "Для структуры курса используй stepik_course_outline (там же статус демо-доступа уроков); stepik_lesson нужен для явного вывода текста в чат. "
         "Комментарии, статистику, неверные решения и отзывы получай только по явному запросу пользователя, отдельно от текста. "
         "Для комментариев всего урока вызывай stepik_lesson_comments один раз, не по каждому шагу. "
         "Не вызывай stepik_lesson_bundle по умолчанию; только если пользователь явно запросил полный пакет с аналитикой."
@@ -167,7 +167,7 @@ def stepik_my_courses(user_id: int | None = None) -> str:
     return _run(work)
 
 
-@mcp.tool(annotations=READ_ONLY, description="Структура курса: секции, уроки и id каждого урока. Отсюда берутся id для stepik_lesson.")
+@mcp.tool(annotations=READ_ONLY, description="Структура курса: секции, уроки, id каждого урока и статус демо-доступа (демо-доступ: открыт/закрыт). Отсюда берутся id для stepik_lesson и номера уроков для stepik_plan_set_lesson_public.")
 def stepik_course_outline(course_id: int) -> str:
     return _run(render_course, CLIENT, course_id)
 
@@ -582,10 +582,27 @@ def stepik_plan_delete_lesson(course_id: int, lesson_position: str) -> str:
 
 
 @mcp.tool(
+    description="План переключения демо-доступа к урокам (настройка урока «Публичный»: «Можно получить доступ к "
+    "уроку без записи на курс»). Ничего не отправляет. public=True — открыть демо-доступ у выбранных уроков, "
+    "public=False — закрыть. lesson_positions — номера уроков вида [\"1.1\", \"1.2\"]; module_position — все уроки "
+    "модуля; если не указано ни то ни другое — все уроки курса. Уроки с уже нужным значением пропускаются. "
+    "Возвращает plan_id, changes (было/станет) и unchanged; применяется stepik_apply_push после подтверждения "
+    "автора. Только для курсов из ALLOWED_WRITE_COURSES.",
+    annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+)
+def stepik_plan_set_lesson_public(course_id: int, public: bool, lesson_positions: list[str] | None = None,
+                                  module_position: int | None = None) -> str:
+    return _run(lambda: json.dumps(
+        publish.plan_set_lesson_public(CLIENT, course_id, public, lesson_positions, module_position),
+        ensure_ascii=False, indent=2))
+
+
+@mcp.tool(
     description="Публикует на Stepik план из stepik_plan_push, stepik_rollback_lesson, "
-    "stepik_plan_create_lesson, stepik_plan_move_lesson, stepik_plan_delete_lesson, "
+    "stepik_plan_create_lesson, stepik_plan_move_lesson, stepik_plan_delete_lesson, stepik_plan_set_lesson_public, "
     "stepik_plan_create_section, stepik_plan_update_section или stepik_plan_update_course: загружает картинки "
-    "и обложку, меняет (текст, настройки, стоимость), добавляет или восстанавливает шаги, создаёт, переименовывает, переставляет и удаляет "
+    "и обложку, меняет (текст, настройки, стоимость), добавляет или восстанавливает шаги, переключает демо-доступ "
+    "к урокам, создаёт, переименовывает, переставляет и удаляет "
     "уроки и модули, обновляет промостраницу курса. Если автор уже явно попросил "
     "опубликовать и в плане нет confirm_steps/confirm_delete — вызывай сразу после stepik_plan_* без повторного "
     "подтверждения; иначе — после показа diff и подтверждения автора. confirm_steps — step_id из плана, которые уже решали ученики; передавайте их, только "

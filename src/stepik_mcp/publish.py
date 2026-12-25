@@ -32,7 +32,8 @@ plan_create_lesson строит план создания нового урок�
 публикуются затем обычным plan_push. plan_move_lesson и plan_delete_lesson переставляют
 урок внутри модуля и удаляют его; Stepik не сдвигает соседние уроки сам, поэтому после
 записи позиции уроков модуля выставляются явно. Название урока меняется через title:
-во frontmatter файла и публикуется обычным plan_push.
+во frontmatter файла и публикуется обычным plan_push. plan_set_lesson_public переключает
+демо-доступ к урокам (is_public: урок можно смотреть без записи на курс).
 """
 
 import difflib
@@ -856,6 +857,8 @@ def apply_push(client, course_id, plan_id, confirm_steps=None, confirm_delete=No
         return _apply_lesson_plan(client, folder, plan_path, plan, confirm_delete)
     if plan.get("kind") in ("create_section", "update_section"):
         return _apply_section_plan(client, folder, plan_path, plan)
+    if plan.get("kind") == "set_lesson_public":
+        return _apply_lesson_public_plan(client, folder, plan_path, plan)
     needed = {op["step_id"] for op in plan["operations"] if op.get("confirm")}
     missing = sorted(needed - set(confirm_steps or []))
     if missing:
@@ -1378,6 +1381,153 @@ def _apply_lesson_plan(client, folder, plan_path, plan, confirm_delete):
                          else "Урок удалён со Stepik. Шаги сохранены в snapshot, локальный файл урока остался на месте.")}
     except StepikError as exc:
         _log(folder, course_id=course_id, lesson_id=lesson_id, operation=plan["kind"], result="error", error=str(exc))
+        raise
+    finally:
+        lock.rmdir()
+
+
+# --------------------------------------------------------------------------
+# Демо-доступ к урокам (is_public)
+# --------------------------------------------------------------------------
+
+def _public_selection(structure, lesson_positions, module_position):
+    """Уроки для переключения демо-доступа: [(позиция, запись структуры)]."""
+    lessons = structure["lessons"]
+    if module_position is not None and lesson_positions is not None:
+        raise StepikError("Укажите что-то одно: lesson_positions или module_position", status=400)
+    if module_position is not None:
+        if type(module_position) is not int or module_position < 1:
+            raise StepikError("module_position должен быть положительным целым числом", status=400)
+        keys = [key for key in lessons if key.split(".")[0] == str(module_position)]
+        if not keys:
+            raise StepikError(f"В курсе нет модуля {module_position}", status=404)
+        keys.sort(key=lambda key: tuple(int(part) for part in key.split(".")))
+        return [(key, lessons[key]) for key in keys]
+    if lesson_positions is not None:
+        if (not isinstance(lesson_positions, list) or not lesson_positions
+                or not all(isinstance(pos, str) for pos in lesson_positions)):
+            raise StepikError("lesson_positions: непустой список номеров уроков вида [\"1.2\", \"2.1\"]", status=400)
+        keys = []
+        for raw in lesson_positions:
+            position = raw.strip()
+            if not re.fullmatch(r"[1-9][0-9]*\.[1-9][0-9]*", position):
+                raise StepikError(f"lesson_positions: «{raw}» — не номер урока вида 1.2", status=400)
+            if position not in lessons:
+                raise StepikError(f"Урока {position} нет в структуре курса", status=404)
+            if position not in keys:
+                keys.append(position)
+        return [(key, lessons[key]) for key in keys]
+    keys = sorted(lessons, key=lambda key: tuple(int(part) for part in key.split(".")))
+    return [(key, lessons[key]) for key in keys]
+
+
+def plan_set_lesson_public(client, course_id, public, lesson_positions=None, module_position=None):
+    """План переключения демо-доступа (is_public) у уроков курса. Ничего не отправляет."""
+    if type(public) is not bool:
+        raise StepikError("public: ожидается true (открыть демо-доступ) или false (закрыть)", status=400)
+    _check_allowed(client, course_id)
+    folder = _course_folder(course_id)
+    structure = course_structure(client, course_id)
+    selected = _public_selection(structure, lesson_positions, module_position)
+    ids = [item["lesson_id"] for _, item in selected]
+    rows = {row["id"]: row for row in client.by_ids("lessons", ids)}
+    missing = [lid for lid in ids if lid not in rows]
+    if missing:
+        raise StepikError(f"API не вернул уроки {missing}", status=404)
+    changes, unchanged = [], []
+    for position, item in selected:
+        row = rows[item["lesson_id"]]
+        old_public = bool(row.get("is_public"))
+        if old_public == public:
+            unchanged.append(position)
+            continue
+        changes.append({
+            "lesson_position": position, "lesson_id": item["lesson_id"], "title": row.get("title", ""),
+            "is_public": {"было": old_public, "станет": public},
+        })
+    if not changes:
+        return {
+            "status": "nothing_to_push", "course_id": course_id, "public": public, "unchanged": unchanged,
+            "note": ("Демо-доступ уже открыт" if public else "Демо-доступ уже закрыт")
+                    + f" у всех выбранных уроков ({len(unchanged)}). На Stepik ничего не отправлено.",
+        }
+    plan_id = _now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
+    plans = _inside(folder, ".stepik/plans")
+    plans.mkdir(parents=True, exist_ok=True)
+    operations = [{
+        "op": "set_lesson_public", "lesson_id": change["lesson_id"],
+        "lesson_position": change["lesson_position"], "title": change["title"],
+        "old_public": change["is_public"]["было"], "new_public": public,
+    } for change in changes]
+    plan = {
+        "version": 1, "plan_id": plan_id, "kind": "set_lesson_public", "created_at": _now().isoformat(),
+        "course_id": course_id, "public": public, "operations": operations,
+    }
+    _atomic_write(_inside(plans, f"{plan_id}.json"), json.dumps(plan, ensure_ascii=False, indent=2) + "\n")
+    return {
+        "status": "planned", "plan_id": plan_id, "course_id": course_id, "kind": "set_lesson_public",
+        "public": public, "changes": changes,
+        **({"unchanged": unchanged} if unchanged else {}),
+        "note": "На Stepik ничего не отправлено. "
+                + ("Уроки станут публичными: их можно будет смотреть без записи на курс."
+                   if public else "Уроки перестанут быть публичными: демо-доступ закроется.")
+                + " Применяется stepik_apply_push после подтверждения автора.",
+    }
+
+
+def _apply_lesson_public_plan(client, folder, plan_path, plan):
+    course_id = plan["course_id"]
+    operations = plan["operations"]
+    lock = _inside(folder, ".stepik-cache.lock")
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        raise StepikError("Папка курса занята другой операцией (.stepik-cache.lock)") from None
+    try:
+        live = course_structure(client, course_id)
+        in_course = {item["lesson_id"] for item in live["lessons"].values()}
+        ids = [op["lesson_id"] for op in operations]
+        if any(lesson_id not in in_course for lesson_id in ids):
+            raise StepikError("REMOTE_CHANGED: уроки из плана больше не входят в курс. Постройте новый план",
+                              status=409)
+        rows = {row["id"]: row for row in client.by_ids("lessons", ids)}
+        for op in operations:
+            row = rows.get(op["lesson_id"])
+            if row is None or bool(row.get("is_public")) != op["old_public"]:
+                raise StepikError(f"REMOTE_CHANGED: демо-доступ урока {op['lesson_id']} изменился на Stepik после "
+                                  "плана. Постройте новый план", status=409)
+        snapshots = _inside(folder, "snapshots")
+        snapshots.mkdir(exist_ok=True)
+        snapshot = _inside(snapshots, f"{_now().strftime('%Y-%m-%d_%H%M%S')}-{plan['plan_id'][-6:]}"
+                                      f"-public-lessons-{course_id}.json")
+        _atomic_write(snapshot, json.dumps({
+            "course_id": course_id, "lessons": [{
+                "lesson_id": op["lesson_id"], "lesson_position": op["lesson_position"],
+                "title": op["title"], "is_public": op["old_public"],
+            } for op in operations],
+        }, ensure_ascii=False, indent=2) + "\n")
+        done = []
+        for op in operations:
+            row = rows[op["lesson_id"]]
+            # Stepik требует title в теле PUT lessons/<id>; передаём текущее название, чтобы его не задеть.
+            client.put(f"lessons/{op['lesson_id']}",
+                       {"lesson": {"title": row.get("title") or op["title"], "is_public": op["new_public"]}})
+            _log(folder, course_id=course_id, lesson_id=op["lesson_id"], operation="set_lesson_public",
+                 old_public=op["old_public"], new_public=op["new_public"], result="ok")
+            done.append({"op": "set_lesson_public", "lesson_id": op["lesson_id"],
+                         "lesson_position": op["lesson_position"], "is_public": op["new_public"]})
+        plan["applied_at"] = _now().isoformat()
+        plan["result"] = "ok"
+        _atomic_write(plan_path, json.dumps(plan, ensure_ascii=False, indent=2) + "\n", replace=True)
+        return {
+            "status": "published", "kind": "set_lesson_public", "course_id": course_id,
+            "public": plan["public"], "done": done, "snapshot": str(snapshot),
+            "note": "Демо-доступ обновлён на Stepik. "
+                    + ("Уроки открыты для просмотра без записи на курс." if plan["public"]
+                       else "Уроки закрыты для просмотра без записи на курс."),
+        }
+    except StepikError as exc:
+        _log(folder, course_id=course_id, operation="set_lesson_public", result="error", error=str(exc))
         raise
     finally:
         lock.rmdir()

@@ -661,9 +661,10 @@ def render_course(client, course_id):
             if not lesson:
                 continue
             steps = len(lesson.get("steps", []))
+            demo = "открыт" if lesson.get("is_public") else "закрыт"
             out.append(
                 f"- **{lesson.get('title')}** — `lesson/{lesson['id']}`, "
-                f"шагов: {steps}"
+                f"шагов: {steps}, демо-доступ: {demo}"
             )
         out.append("")
     return "\n".join(out)
