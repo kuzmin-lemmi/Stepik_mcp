@@ -1,3 +1,3 @@
 """Stepik MCP — MCP-сервер для работы AI-агентов с курсами Stepik."""
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
