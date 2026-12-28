@@ -15,8 +15,8 @@ import re
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
-from . import (competitors, coursemap, learners, lessoncheck, lessontools, moderation, promo, publish, refresh,
-               roundtrip, setupcheck, solution, staging, versions)
+from . import (competitors, coursemap, learners, lessoncheck, lessontools, moderation, practice, promo, publish,
+               refresh, roundtrip, setupcheck, solution, staging, versions)
 from . import workspace as sw
 from .analytics import render_lesson_bundle, render_lesson_stats, render_step_stats
 from .client import StepikClient, StepikError
@@ -44,7 +44,8 @@ mcp = MCPServer(
         "1) скачать тексты уроков (stepik_cache_lesson, stepik_pull_course, stepik_cache_course_text_lessons) "
         "без рецензии и правок; 2) править курс вместе: один раз вызови stepik_start_editing и следуй правилам "
         "из его ответа и AGENTS.md папки курса; 3) пройти курс учеником-тестировщиком: stepik_start_editing с "
-        "mode='student', уроки по порядку, отчёт о том, что мешает ученику, без правок. "
+        "mode='student' (level='novice', 'intermediate' или 'experienced', опционально background='...'), "
+        "уроки по порядку, отчёт о том, что мешает ученику этого уровня, без правок. "
         "Если ответ называет last_handoff, прочитай передачу и предложи продолжить с того места. "
         "Длинный урок читай по шагам: stepik_lesson_outline даёт строки файла каждого шага. Перед правкой урока "
         "сохраняй версию stepik_save_version. "
@@ -206,16 +207,19 @@ def stepik_pull_course(course_id: int) -> str:
 
 @mcp.tool(
     description="Начать совместную работу над курсом. mode='edit' — править курс вместе, mode='student' — пройти "
-    "курс учеником-тестировщиком. Готовит папку курса: правила (в том числе rules/STUDENT_TEST_RULES.md), "
-    "DECISIONS.md и карту курса COURSE_LOGIC.md (о чём курс, модули, что ученик узнаёт в каждом уроке). Карта "
-    "создаётся один раз по структуре курса и дальше не перезаписывается. Возвращает путь к карте, незаполненные и "
-    "отсутствующие в ней уроки, последнюю передачу и правила режима, без текста уроков. Только GET к Stepik, и "
-    "только если карты или структуры ещё нет.",
+    "курс учеником-тестировщиком. Для mode='student' задаётся level: 'novice' (полный новичок), "
+    "'intermediate' (специалист среднего уровня, знает базу / предыдущую ступень) или 'experienced' "
+    "(специалист с опытом), и опционально background — профиль стартовых знаний ученика (дополнительно к "
+    "COURSE_STYLE.md и COURSE_INFO.md). Готовит папку курса: правила (в том числе rules/STUDENT_TEST_RULES.md, "
+    "rules/STUDENT_INTERMEDIATE_RULES.md, rules/STUDENT_EXPERIENCED_RULES.md), DECISIONS.md и карту курса "
+    "COURSE_LOGIC.md. Карта создаётся один раз по структуре курса и дальше не перезаписывается. Возвращает путь "
+    "к карте, незаполненные и отсутствующие в ней уроки, последнюю передачу и правила режима, без текста уроков. "
+    "Только GET к Stepik, и только если карты или структуры ещё нет.",
     annotations=LOCAL_WRITE,
 )
-def stepik_start_editing(course_id: int, mode: str = "edit", level: str = "novice") -> str:
-    """level для mode='student': novice — полный новичок, experienced — ученик с опытом."""
-    return _local(coursemap.start_editing, course_id, mode, level)
+def stepik_start_editing(course_id: int, mode: str = "edit", level: str | None = None, background: str = "") -> str:
+    """level для mode='student': novice / intermediate / experienced; если не задан — берётся из COURSE_STYLE.md."""
+    return _local(coursemap.start_editing, course_id, mode, level, background)
 
 
 # Только локальные файлы: без запросов к Stepik.
@@ -267,10 +271,11 @@ def stepik_restore_version(course_id: int, lesson_position: str, version: str, s
 
 
 @mcp.tool(
-    description="Запустить примеры ```python из локального урока и сравнить вывод с блоком ```text после примера. "
-    "Код автора курса выполняется на этом компьютере: отдельный процесс, временная папка, без секретов сервера, "
-    "пустой ввод, до 5 секунд. step — номер шага, чтобы проверить только его. Вызывать по запросу автора или в "
-    "режимах правки и проверки учеником. Возвращает только проблемные примеры и сводку.",
+    description="Запустить примеры ```python и ```rust из локального урока и сравнить вывод с блоком ```text "
+    "после примера. Для Rust блоки ```rust,compile_fail или примеры перед error[E0XXX] проверяются на реальную "
+    "ошибку компиляции и совпадение кода ошибки. Код выполняется на этом компьютере: отдельный процесс, "
+    "временная папка, без секретов сервера, пустой ввод. step — номер шага, чтобы проверить только его. "
+    "Возвращает только проблемные примеры и сводку.",
     annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True,
                                 open_world_hint=False),
 )
@@ -280,12 +285,13 @@ def stepik_run_examples(course_id: int, lesson_position: str, step: int | None =
 
 @mcp.tool(
     description="Проверка всех скачанных уроков курса тем же способом, что stepik_check_lesson: сводка по курсу "
-    "(где больше забегания вперёд, отсылок, «очевидно», длинных шагов, заданий без теории, какие уроки длиннее "
-    "остальных) и таблица в новом файле sessions/ГГГГ-ММ-ДД-course-check.md. Без запросов к Stepik.",
+    "(где больше забегания вперёд, отсылок, «очевидно», длинных шагов, заданий без теории, замечаний к заданиям "
+    "и битых картинок) и таблица в новом файле sessions/ГГГГ-ММ-ДД-course-check.md. level (novice / intermediate / "
+    "experienced) задаёт порог длины шага; по умолчанию берётся из COURSE_STYLE.md. Без запросов к Stepik.",
     annotations=LOCAL_ONLY_WRITE,
 )
-def stepik_check_course(course_id: int) -> str:
-    return _offline(lessoncheck.check_course, course_id)
+def stepik_check_course(course_id: int, level: str | None = None) -> str:
+    return _offline(lessoncheck.check_course, course_id, level)
 
 
 @mcp.tool(
@@ -363,14 +369,51 @@ def stepik_stage_lesson(course_id: int, lesson_position: str, test_course_id: in
 
 
 @mcp.tool(
-    description="Проверка локального урока по карте курса COURSE_LOGIC.md: термины, которые карта относит к более "
-    "поздним урокам (забегание вперёд, отдельно — в заданиях), отсылки к другим урокам и будущему материалу, "
-    "«очевидно» и «как известно» вместо объяснения, длинные шаги, задания без теории перед ними. Эвристика: "
-    "находки проверяет агент. Только локальные файлы, ответ — номера шагов и короткие цитаты.",
+    description="Проверка локального урока по карте курса COURSE_LOGIC.md: термины из будущих уроков (с учётом "
+    "пререквизитов из COURSE_LOGIC.md и COURSE_STYLE.md), отсылки к другим урокам и будущему материалу, "
+    "«очевидно» вместо объяснения, длинные шаги (порог зависит от level: novice / intermediate / experienced), "
+    "задания без теории перед ними, замечания к заданиям (нет solution:/тестов/feedback, выделяющийся правильный "
+    "ответ) и битые локальные картинки. Без запросов к Stepik.",
     annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
 )
-def stepik_check_lesson(course_id: int, lesson_position: str) -> str:
-    return _offline(lessoncheck.check_lesson, course_id, lesson_position)
+def stepik_check_lesson(course_id: int, lesson_position: str, level: str | None = None) -> str:
+    return _offline(lessoncheck.check_lesson, course_id, lesson_position, level)
+
+
+@mcp.tool(
+    description="Спроектировать практику для локального урока: строит матрицу покрытия новых терминов из "
+    "COURSE_LOGIC.md, находит непокрытые темы, перечисляет запрещённые будущие термины, оценивает текущие "
+    "квизы и задачи на код и рекомендует план (форматы сильных квизов и лестница из 3 задач) с учётом уровня "
+    "курса и rules/TASK_PATTERNS.md. Без запросов к Stepik.",
+    annotations=LOCAL_READ,
+)
+def stepik_design_practice(course_id: int, lesson_position: str, level: str | None = None) -> str:
+    return _offline(practice.design_practice, course_id, lesson_position, level)
+
+
+@mcp.tool(
+    description="Автоматический краш-тест задач на код и квизов локального урока: проверяет структуру YAML и "
+    "steps.validate, число/дубли/константность тестов, совпадение примеров условия с tests, эталонное решение "
+    "(solution:) через локальный запуск/компиляцию (включая предупреждения rustc), отсутствие готового решения "
+    "в шаблоне, забегания вперёд, а в квизах — длину и feedback вариантов и реальную компиляцию Rust-кода "
+    "в вопросе и правильных ответах. Без запросов к Stepik.",
+    annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True,
+                                open_world_hint=False),
+)
+def stepik_verify_tasks(course_id: int, lesson_position: str, strict_warnings: bool = True,
+                        check_quiz_code: bool = True) -> str:
+    return _offline(practice.verify_tasks, course_id, lesson_position, strict_warnings, check_quiz_code)
+
+
+@mcp.tool(
+    description="Поиск паттернов сильных квизов, задач и типичных ловушек по теме: сначала во встроенном банке "
+    "паттернов (по открытым курсам с MIT / Apache-2.0), а при include_github=True — дополнительный GET-запрос "
+    "к GitHub Code Search API только по белому списку открытых репозиториев (возвращаются метаданные и лицензия, "
+    "не код для копирования). Условия, сюжет и тесты нужно писать авторскими под текущий урок.",
+    annotations=READ_ONLY,
+)
+def stepik_search_github_patterns(topic: str, level: str = "", include_github: bool = True, limit: int = 8) -> str:
+    return _local(lambda _client, *rest: practice.search_github_patterns(*rest), topic, level, include_github, limit)
 
 
 @mcp.tool(
@@ -402,19 +445,47 @@ def prompt_start() -> str:
 
 
 @mcp.prompt(name="stepik_student", title="Stepik: пройти курс учеником",
-            description="Агент-тестировщик проходит уроки по порядку и ищет, что мешает ученику.")
-def prompt_student(course_id: str = "", lessons: str = "", level: str = "novice") -> str:
+            description="Агент-тестировщик проходит уроки по порядку как новичок, средний или опытный специалист.")
+def prompt_student(course_id: str = "", lessons: str = "", level: str = "novice", background: str = "") -> str:
     target = f"курса {course_id}" if course_id else "курса (спроси у меня номер)"
     which = f"уроки {lessons}" if lessons else "уроки по порядку с первого (или те, что я назову)"
-    who = "ученик с опытом" if level == "experienced" else "полный новичок"
-    level = "experienced" if level == "experienced" else "novice"
+    level = level if level in coursemap.STUDENT_PROFILES else "novice"
+    profile = coursemap.STUDENT_PROFILES[level]
+    who = profile["label"]
+    rules_file = profile["rules_file"]
+    bg = background.strip()
+    bg_arg = f" и background={json.dumps(bg, ensure_ascii=False)}" if bg else ""
+    if level == "novice":
+        stance = "прочитай его как ученик, который знает только пройденные уроки, реши задания сам по материалу урока"
+        report_name = "sessions/ГГГГ-ММ-ДД-student-<урок>.md"
+    else:
+        stance = (
+            "прочитай его с позиции своего уровня (опираясь на входные требования из COURSE_STYLE.md, "
+            "COURSE_INFO.md, COURSE_LOGIC.md и заданный профиль знаний), реши задания сам"
+        )
+        report_name = f"sessions/ГГГГ-ММ-ДД-student-<урок>-{level}.md"
     return (
-        f"Режим «ученик-тестировщик» ({who}) для {target}. Вызови stepik_start_editing с mode='student' и "
-        f"level='{level}' и следуй правилам из ответа. Пройди {which}: скачай урок, прочитай его как ученик, "
-        "который знает только пройденные уроки, реши задания сам по материалу урока, вызови stepik_check_lesson и "
-        "stepik_run_examples. Критерии — rules/STUDENT_TEST_RULES.md. "
-        "Отчёт запиши в sessions/ГГГГ-ММ-ДД-student-<урок>.md, а мне в чате коротко: номер, где, что случилось "
+        f"Режим «ученик-тестировщик» ({who}) для {target}. Вызови stepik_start_editing с mode='student', "
+        f"level='{level}'{bg_arg} и следуй правилам из ответа. Пройди {which}: скачай урок, {stance}, "
+        f"вызови stepik_check_lesson и stepik_run_examples. Критерии — {rules_file}. "
+        f"Отчёт запиши в {report_name}, а мне в чате коротко: номер, где, что случилось "
         "с учеником, тяжесть. Уроки и карту не меняй. В конце предложи перейти к правке по находкам."
+    )
+
+
+@mcp.prompt(name="stepik_create_tasks", title="Stepik: создать практику для урока",
+            description="Строит матрицу покрытия, проектирует сильные квизы и задачи на код и проверяет их.")
+def prompt_create_tasks(course_id: str = "", lesson: str = "", level: str = "") -> str:
+    target = f"урока {lesson} курса {course_id}" if course_id and lesson else "урока (спроси у меня курс и урок)"
+    lvl_arg = f", level='{level}'" if level else ""
+    return (
+        f"Режим создания практики для {target}. Вызови stepik_design_practice{lvl_arg}, прочитай "
+        "rules/TASK_PATTERNS.md, COURSE_STYLE.md и нужные шаги урока. При необходимости подсмотри идеи и ловушки "
+        "через stepik_search_github_patterns (только как источник идей — условия, сюжет и тесты пиши 100% "
+        "авторскими). Покажи мне матрицу покрытия (какие навыки/термины закрывает каждое задание) и короткий "
+        "план: 2–3 сильных квиза (предсказание вывода/ошибки, найди баг, trade-off) и лестницу из 3 задач на код "
+        "(разогрев, рабочая, ловушка). После моего согласия добавь задания (<!-- new_step -->, solution:, tests:, "
+        "feedback) и обязательно прогони stepik_verify_tasks перед stepik_plan_push."
     )
 
 
@@ -652,10 +723,11 @@ def stepik_apply_delete_comments(course_id: int, plan_id: str, confirm_count: in
 @mcp.tool(
     description="Локально проверить решение задачи на код по всем тестам шага (GET к Stepik, без отправки "
     "решения и без записи). step_id — id шага-задачи (block.name=code). code — код решения, language — язык из "
-    "шаблона задачи (lua, python3, julia и т.п.; если язык один, можно не указывать). Поддерживаются Python, "
-    "Julia и Lua, если интерпретатор установлен; код выполняется в отдельном процессе во временной папке без "
-    "секретов сервера. Возвращает status, passed/total и до 3 проваленных тестов. Если у задачи свой checker, "
-    "вывод сравнивается с ожидаемым без пробелов по краям.",
+    "шаблона задачи (rust, python3, lua, julia и т.п.; если язык один, можно не указывать). Поддерживаются "
+    "Python, Julia, Lua и Rust, если интерпретатор или компилятор rustc установлен; код выполняется в отдельном "
+    "процессе во временной папке без секретов сервера. Возвращает status, passed/total и до 3 проваленных тестов "
+    "(для Rust — также compile_error и warnings). Если у задачи свой checker, вывод сравнивается с ожидаемым "
+    "без пробелов по краям.",
     annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True,
                                 open_world_hint=True),
 )

@@ -5,7 +5,9 @@
 """
 
 import html
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,10 +24,13 @@ from .steps import load_yaml, split_body
 
 FENCE_OPEN = re.compile(r"^(\s*)(`{3,})\s*([\w+#.-]*)(.*)$")
 PYTHON = {"python", "py", "python3"}
+RUST = {"rust", "rs"}
 OUTPUT = {"", "text", "output", "console", "plaintext", "txt", "out"}
 MAX_GAP = 100
 MAX_RUNS = 100
 RUN_TIMEOUT = 5
+RUST_COMPILE_TIMEOUT = 20
+RUST_ERR_CODE = re.compile(r"error\[(E\d{4})\]")
 IMAGE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)")
 
 
@@ -147,8 +152,102 @@ def _same(got, expected):
     return norm(got) == norm(expected)
 
 
+def _fence_flags(lang, extra):
+    """Флаги блока кода вида ```rust,compile_fail или ```rust ignore."""
+    parts = [part.strip().lower() for part in re.split(r"[,\s]+", f"{lang},{extra}") if part.strip()]
+    return set(parts[1:]) if len(parts) > 1 else set()
+
+
+def _expects_rust_error(expected):
+    if not expected:
+        return False
+    stripped = expected.strip()
+    return bool(RUST_ERR_CODE.search(stripped)) or stripped.startswith(("error:", "error["))
+
+
+def _run_rust(code, *, wrap_if_needed=False):
+    rustc = shutil.which("rustc")
+    if not rustc:
+        return "no_compiler", "", "rustc не найден"
+    source = code
+    if wrap_if_needed and not re.search(r"\bfn\s+main\s*\(", code) and not re.search(r"(?m)^\s*(?:pub\s+)?fn\s+", code):
+        source = f"fn main() {{\n{code}\n}}\n"
+    with tempfile.TemporaryDirectory(prefix="stepik-rust-example-") as work:
+        program = Path(work) / "example.rs"
+        binary = Path(work) / ("example.exe" if os.name == "nt" else "example")
+        program.write_text(source, encoding="utf-8")
+        try:
+            compiled = subprocess.run(
+                [rustc, "--edition=2021", str(program), "-o", str(binary)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=RUST_COMPILE_TIMEOUT, cwd=work, env=_environment(),
+            )
+        except subprocess.TimeoutExpired:
+            return "compile_timeout", "", f"превышено время компиляции {RUST_COMPILE_TIMEOUT} с"
+        if compiled.returncode != 0:
+            return "compile_error", "", (compiled.stderr or "").strip()
+        try:
+            result = subprocess.run(
+                [str(binary)], input="", capture_output=True,
+                text=True, encoding="utf-8", errors="replace",
+                timeout=RUN_TIMEOUT, cwd=work, env=_environment(),
+            )
+        except subprocess.TimeoutExpired:
+            return "timeout", "", f"превышено время {RUN_TIMEOUT} с"
+    stderr = (result.stderr or "").strip()
+    if result.returncode:
+        return "runtime_error", result.stdout or "", stderr or f"код завершения {result.returncode}"
+    return "ok", result.stdout or "", stderr
+
+
+def _run_rust_example(entry, block, expected):
+    flags = _fence_flags(block["lang"], block.get("extra", ""))
+    if flags & {"ignore", "no_run"}:
+        entry["status"] = "ignored"
+        return
+    compile_fail = "compile_fail" in flags or _expects_rust_error(expected)
+    has_main = bool(re.search(r"\bfn\s+main\s*\(", block["code"]))
+    if not has_main and not compile_fail:
+        entry["status"] = "fragment"
+        return
+    phase, got, stderr = _run_rust(block["code"], wrap_if_needed=compile_fail)
+    if phase == "no_compiler":
+        entry.update(status="no_compiler", error=stderr)
+    elif compile_fail:
+        if phase == "ok":
+            entry["status"] = "unexpected_compile"
+        elif phase in ("compile_timeout", "timeout"):
+            entry["status"] = "timeout"
+        elif phase == "compile_error":
+            expected_codes = sorted(set(RUST_ERR_CODE.findall(expected or "")))
+            got_codes = sorted(set(RUST_ERR_CODE.findall(stderr or "")))
+            missing = [code for code in expected_codes if code not in got_codes]
+            if missing:
+                first_line = next((line for line in stderr.splitlines() if line.strip()), stderr)
+                entry.update(status="differs", expected=", ".join(expected_codes),
+                             got=", ".join(got_codes) or _clip(first_line, 120))
+            else:
+                entry["status"] = "ok"
+        else:
+            entry.update(status="error", error=_clip(stderr, 160))
+    else:
+        if phase in ("compile_timeout", "timeout"):
+            entry["status"] = "timeout"
+        elif phase in ("compile_error", "runtime_error"):
+            first_line = next((line for line in stderr.splitlines() if line.strip()), stderr)
+            entry.update(status="error", error=_clip(first_line, 160))
+        elif expected is None:
+            entry["status"] = "no_expected_output"
+        elif not got.strip():
+            entry["status"] = "no_output"
+        elif _same(got, expected):
+            entry["status"] = "ok"
+        else:
+            entry.update(status="differs", expected=_clip(expected.strip()), got=_clip(got.strip()))
+
+
 def run_examples(course_id, lesson_position, step=None):
-    """Запускает примеры Python из урока и сравнивает вывод с показанным в тексте."""
+    """Запускает примеры Python и Rust из урока и сравнивает вывод (или ошибку компиляции) с текстом."""
     _, _, path = lesson_file(course_id, lesson_position)
     lines, segments = step_segments(path.read_text(encoding="utf-8"))
     results, runs, counts = [], 0, {}
@@ -163,14 +262,26 @@ def run_examples(course_id, lesson_position, step=None):
                                        if not line.startswith("## ")))
         blocks = code_blocks(condition)
         for index, block in enumerate(blocks):
-            if block["lang"] not in PYTHON:
+            is_python = block["lang"] in PYTHON
+            is_rust = block["lang"] in RUST
+            if not is_python and not is_rust:
                 continue
             following = blocks[index + 1] if index + 1 < len(blocks) else None
             expected = None
             if following and following["lang"] in OUTPUT and len(following["gap"]) <= MAX_GAP:
                 expected = following["code"]
-            entry = {"step": number, "example": index + 1, "first_line": _clip(block["code"].strip().split("\n")[0], 80)}
-            if re.search(r"(?m)^>>> ", block["code"]):
+            entry = {"step": number, "example": index + 1, "lang": block["lang"],
+                     "first_line": _clip(block["code"].strip().split("\n")[0], 80)}
+            if is_rust:
+                if runs >= MAX_RUNS:
+                    entry["status"] = "not_run"
+                else:
+                    flags = _fence_flags(block["lang"], block.get("extra", ""))
+                    has_main = bool(re.search(r"\bfn\s+main\s*\(", block["code"]))
+                    if not (flags & {"ignore", "no_run"}) and (has_main or "compile_fail" in flags or _expects_rust_error(expected)):
+                        runs += 1
+                    _run_rust_example(entry, block, expected)
+            elif re.search(r"(?m)^>>> ", block["code"]):
                 entry["status"] = "repl"
             elif runs >= MAX_RUNS:
                 entry["status"] = "not_run"
@@ -197,16 +308,19 @@ def run_examples(course_id, lesson_position, step=None):
                     entry.update(status="differs", expected=_clip(expected.strip()), got=_clip(got.strip()))
             counts[entry["status"]] = counts.get(entry["status"], 0) + 1
             results.append(entry)
-    problems = [entry for entry in results if entry["status"] in ("error", "differs", "timeout")]
+    problems = [entry for entry in results if entry["status"] in ("error", "differs", "timeout", "unexpected_compile")]
     return {
         "status": "ok", "lesson": lesson_position, "examples": len(results), "counts": counts,
         "problems": problems[:20],
-        "note": "Запускаются только блоки ```python без запросов к Stepik: отдельный процесс, временная папка, "
-                f"без секретов сервера, пустой ввод, до {RUN_TIMEOUT} с. Ожидаемый вывод — следующий блок "
-                "```text (или без языка) сразу после примера. fragment — кусок кода, который опирается на код выше "
-                "или вырван из функции (NameError, return вне функции): сам по себе не ошибка; no_output — пример "
-                "ничего не выводит, блок после него не сравнивается; needs_input — пример ждёт ввода; missing_module — нужна "
-                "библиотека; repl — пример в стиле >>>, не запускается.",
+        "note": "Запускаются блоки ```python и ```rust (если установлен rustc) без запросов к Stepik: "
+                f"отдельный процесс, временная папка, без секретов сервера, пустой ввод, до {RUN_TIMEOUT} с "
+                f"(компиляция Rust — до {RUST_COMPILE_TIMEOUT} с). Ожидаемый вывод — следующий блок ```text "
+                "(или без языка) сразу после примера. Для Rust блоки ```rust,compile_fail или примеры, за "
+                "которыми идёт error[E0XXX], проверяются на ошибку компиляции и совпадение кода ошибки. "
+                "unexpected_compile — пример должен был не скомпилироваться, но собрался; fragment — кусок кода "
+                "без fn main() / опирается на код выше; ignored — блок помечен ignore/no_run; no_output — пример "
+                "ничего не выводит; needs_input — ждёт ввода; missing_module — нужна библиотека; no_compiler — "
+                "не найден rustc; repl — пример в стиле >>>.",
     }
 
 

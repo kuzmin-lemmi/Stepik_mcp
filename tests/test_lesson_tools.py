@@ -1,4 +1,6 @@
 import json
+import shutil
+import unittest
 from unittest.mock import patch
 
 from stepik_mcp import coursemap, learners, lessoncheck, lessontools, publish, staging, versions
@@ -172,6 +174,42 @@ class LessonToolsTests(PreparedCourse):
         self.assertEqual(result["top"][0]["count"], 2)
         self.assertEqual({group.get("feedback") for group in result["top"]}, {None, "Failed test #3"})
 
+    def test_task_mistakes_groups_rust_compiler_errors(self):
+        rows = [
+            {"status": "wrong", "reply": '{"code": "let b = a;"}',
+             "hint": "error[E0382]: borrow of moved value: `a`\n --> main.rs:4:20"},
+            {"status": "wrong", "reply": '{"code": "let y = total;"}',
+             "hint": "error[E0382]: borrow of moved value: `total`\n --> main.rs:9:12"},
+        ]
+        with patch.object(learners, "step_submissions", return_value=(rows, False)):
+            result = learners.task_mistakes(None, 14)
+        self.assertEqual((result["wrong"], result["groups"]), (2, 1))
+        group = result["top"][0]
+        self.assertEqual(group["by"], "compiler_error")
+        self.assertEqual(group["count"], 2)
+        self.assertEqual(group["share"], 1.0)
+        self.assertIn("rustc E0382", group["feedback"])
+
+    def test_start_editing_autodetects_level_and_background_from_style(self):
+        coursemap.start_editing(self.client, 1)
+        style = self.folder / "COURSE_STYLE.md"
+        style.write_text(
+            style.read_text(encoding="utf-8")
+            .replace("- Уровень ученика на входе: <!-- novice / intermediate / experienced -->",
+                     "- Уровень ученика на входе: средний (Ступень 2)")
+            .replace("- Что ученик уже должен уметь:",
+                     "- Что ученик уже должен уметь: struct, enum, match"),
+            encoding="utf-8",
+        )
+        auto = coursemap.start_editing(self.client, 1, "student")
+        self.assertEqual(auto["level"], "intermediate")
+        self.assertEqual(auto["level_source"], "COURSE_STYLE.md")
+        self.assertEqual(auto["background"], "struct, enum, match")
+
+        override = coursemap.start_editing(self.client, 1, "student", "novice")
+        self.assertEqual(override["level"], "novice")
+        self.assertNotIn("level_source", override)
+
     def test_metrics_snapshots_compare_before_and_after(self):
         self.prepare()
         stats = {"attempts_loaded": 10, "truncated": False, "counts": {"correct": 4, "wrong": 6},
@@ -215,5 +253,62 @@ class LessonToolsTests(PreparedCourse):
         result = coursemap.start_editing(self.client, 1, "student", "experienced")
         self.assertEqual(result["level"], "experienced")
         self.assertIn("с опытом", result["rules"][0])
+        self.assertIn("rules/STUDENT_EXPERIENCED_RULES.md", result["read_first"])
+        self.assertIn("COURSE_STYLE.md", result["read_first"])
+        self.assertTrue((self.folder / "rules/STUDENT_EXPERIENCED_RULES.md").is_file())
         with self.assertRaises(StepikError):
             coursemap.start_editing(self.client, 1, "student", "expert")
+
+    def test_student_intermediate_level_and_background(self):
+        coursemap.start_editing(self.client, 1)
+        (self.folder / "COURSE_INFO.md").write_text("# Info\n", encoding="utf-8")
+
+        result = coursemap.start_editing(
+            self.client, 1, "student", "intermediate",
+            background="прошёл Ступень 1 Rust: struct, enum, match, ссылки и срезы",
+        )
+
+        self.assertEqual(result["level"], "intermediate")
+        self.assertEqual(result["background"], "прошёл Ступень 1 Rust: struct, enum, match, ссылки и срезы")
+        self.assertEqual(
+            result["read_first"],
+            ["rules/STUDENT_INTERMEDIATE_RULES.md", "COURSE_STYLE.md", "COURSE_LOGIC.md", "COURSE_INFO.md"],
+        )
+        self.assertIn("среднего уровня", result["rules"][0])
+        self.assertIn("Ступень 1 Rust", result["rules"][1])
+        self.assertFalse(any("знай только то, что было в пройденных уроках" in r for r in result["rules"]))
+        rules_text = (self.folder / "rules/STUDENT_INTERMEDIATE_RULES.md").read_text(encoding="utf-8")
+        self.assertIn("Входной порог", rules_text)
+        self.assertIn("идиоматич", rules_text.lower())
+
+    def test_student_background_omitted_when_empty_or_edit_mode(self):
+        res_student = coursemap.start_editing(self.client, 1, "student", "novice", background="   ")
+        self.assertNotIn("background", res_student)
+        res_edit = coursemap.start_editing(self.client, 1, "edit", background="ignored")
+        self.assertNotIn("background", res_edit)
+
+    @unittest.skipUnless(shutil.which("rustc"), "rustc not installed")
+    def test_run_examples_rust_and_compile_fail(self):
+        path = self.prepare()
+        rust_lesson = (
+            "---\nformat: 6\n---\n# Rust examples\n\n"
+            "<!-- step_id: 41 -->\n## Шаг 1\n\n"
+            "```rust\nfn main() {\n    println!(\"{}\", 2 + 2);\n}\n```\n\n"
+            "```text\n4\n```\n\n"
+            "```rust\nfn main() {\n    println!(\"1\");\n}\n```\n\n"
+            "```text\n2\n```\n\n"
+            "```rust\nlet x = 42;\n```\n\n"
+            "```rust,compile_fail\nlet s = String::from(\"hi\");\nlet t = s;\nprintln!(\"{s}\");\n```\n\n"
+            "```text\nerror[E0382]: borrow of moved value\n```\n\n"
+            "```rust,compile_fail\nfn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n```\n\n"
+            "```rust\nfn main() {\n    let x: i32 = \"bad\";\n}\n```\n\n"
+            "```text\nerror[E0382]: wrong code\n```\n"
+        )
+        path.write_text(rust_lesson, encoding="utf-8")
+        result = lessontools.run_examples(1, "1.2")
+        self.assertEqual(result["counts"], {"ok": 2, "differs": 2, "fragment": 1, "unexpected_compile": 1})
+        statuses = {item["status"] for item in result["problems"]}
+        self.assertEqual(statuses, {"differs", "unexpected_compile"})
+        code_mismatch = next(item for item in result["problems"] if item["status"] == "differs"
+                             and item.get("expected") == "E0382")
+        self.assertIn("E0308", code_mismatch["got"])

@@ -55,24 +55,75 @@ EDIT_RULES = [
     "Публикация: если автор уже явно попросил опубликовать и в плане нет confirm_steps/confirm_delete — сразу "
     "stepik_plan_push → stepik_apply_push без второго вопроса; иначе покажи diff и жди «да».",
 ]
-STUDENT_RULES = [
-    "Ты ученик, а не редактор: проходи уроки по порядку и знай только то, что было в пройденных уроках.",
-    "Критерии проверки — rules/STUDENT_TEST_RULES.md. Карту COURSE_LOGIC.md используй, чтобы понять, "
-    "что ученик уже прошёл и что вводится позже, а не чтобы додумывать урок.",
-    "Задания решай сам только по материалу урока. Не смог решить или пришлось догадываться — это находка.",
-    "stepik_check_lesson подскажет термины из будущих уроков, отсылки и «очевидно»; проверь их глазами ученика.",
-    "Отчёт пиши в sessions/ГГГГ-ММ-ДД-student-<урок>.md: номер, где (шаг и цитата), что случилось с учеником, "
-    "тяжесть (блокер / мешает / мелочь), критерий. Урок и карту не меняй.",
+STUDENT_COMMON_RULES = [
+    "Ты ученик, а не редактор: проходи уроки по порядку, не заглядывай в будущие уроки и не додумывай то, "
+    "чего в курсе ещё не было.",
     "Примеры кода проверяй stepik_run_examples: ошибка или другой вывод в примере — находка.",
+    "Отчёт пиши в sessions/ГГГГ-ММ-ДД-student-<урок>.md (для не-новичка можно с суффиксом уровня, "
+    "например ...-student-<урок>-intermediate.md): укажи уровень ученика, затем находки — номер, где "
+    "(шаг и цитата), что случилось с учеником, тяжесть (блокер / мешает / мелочь), критерий. "
+    "Урок и карту не меняй.",
     "После отчёта предложи автору перейти к правке: режим «править курс вместе» начнёт с находок ученика.",
 ]
-LEVELS = {
-    "novice": "Ты полный новичок: знаешь только то, что было в пройденных уроках этого курса. Любой "
-              "необъяснённый термин, пропущенный шаг рассуждения или «догадайся сам» — находка.",
-    "experienced": "Ты ученик с опытом: основы знаешь, но курс проходишь впервые. Ищи то, что мешает именно "
-                   "тебе: долгие повторы известного, медленный темп, задания без новой мысли, неточности, "
-                   "которые опытный заметит сразу.",
+STUDENT_PROFILES = {
+    "novice": {
+        "label": "полный новичок",
+        "rules_file": "rules/STUDENT_TEST_RULES.md",
+        "read_first": ["rules/STUDENT_TEST_RULES.md", LOGIC_FILE],
+        "role": (
+            "Ты полный новичок: знаешь только то, что было в пройденных уроках этого курса. Любой "
+            "необъяснённый термин, пропущенный шаг рассуждения или «догадайся сам» — находка."
+        ),
+        "rules": [
+            "Критерии проверки — rules/STUDENT_TEST_RULES.md. Карту COURSE_LOGIC.md используй, чтобы понять, "
+            "что ученик уже прошёл и что вводится позже, а не чтобы додумывать урок.",
+            "Задания решай сам только по материалу урока. Не смог решить или пришлось догадываться — это находка.",
+            "stepik_check_lesson подскажет термины из будущих уроков, отсылки и «очевидно»; проверь их глазами новичка.",
+        ],
+    },
+    "intermediate": {
+        "label": "специалист среднего уровня",
+        "rules_file": "rules/STUDENT_INTERMEDIATE_RULES.md",
+        "read_first": ["rules/STUDENT_INTERMEDIATE_RULES.md", "COURSE_STYLE.md", LOGIC_FILE],
+        "role": (
+            "Ты специалист среднего уровня: уже знаешь базу и/или прошёл предыдущую ступень, но этот курс "
+            "проходишь впервые. Не придирайся к базовым понятиям из входных требований, но требуй глубины, "
+            "технической точности, честных объяснений «почему это работает так» и осмысленной практики."
+        ),
+        "rules": [
+            "Стартовые знания бери из «Для кого курс / Уровень ученика на входе / Что ученик уже должен уметь» "
+            "в COURSE_STYLE.md, «Начальные требования» в COURSE_INFO.md (если есть) и «Для кого» в COURSE_LOGIC.md. "
+            "Всё сверх заявленного входа без объяснения — скрытый пререквизит и находка.",
+            "Критерии проверки — rules/STUDENT_INTERMEDIATE_RULES.md. Карту COURSE_LOGIC.md используй, чтобы "
+            "сверять, какие новые темы уже введены в этом курсе, а какие запланированы позже.",
+            "Задания решай сам, опираясь на входную базу и материал урока: проверяй, что задача отрабатывает "
+            "именно новую концепцию, а не рутинный ввод-вывод, и что тесты честны к валидным альтернативным решениям.",
+            "stepik_check_lesson подскажет термины из будущих уроков курса, отсылки и «очевидно»: отфильтруй "
+            "то, что входит в базовый уровень ученика, и проверь реальные пробелы и забегания вперёд.",
+        ],
+    },
+    "experienced": {
+        "label": "специалист с опытом",
+        "rules_file": "rules/STUDENT_EXPERIENCED_RULES.md",
+        "read_first": ["rules/STUDENT_EXPERIENCED_RULES.md", "COURSE_STYLE.md", LOGIC_FILE],
+        "role": (
+            "Ты специалист с опытом: уверенно владеешь основой и практикой, но курс проходишь впервые. Ищи то, "
+            "что мешает именно опытному: долгие повторы известного и воду, медленный темп, задания без новой "
+            "мысли, неточности и антипаттерны, которые практик заметит сразу."
+        ),
+        "rules": [
+            "Стартовые знания бери из COURSE_STYLE.md, COURSE_INFO.md (если есть) и COURSE_LOGIC.md. "
+            "Оценивай, даёт ли урок реальную пользу сверх базы.",
+            "Критерии проверки — rules/STUDENT_EXPERIENCED_RULES.md. Карту COURSE_LOGIC.md используй, чтобы "
+            "видеть замысел курса и не путать осознанный повтор с водой.",
+            "Задания решай сам с позиции практика: проверяй, не ломают ли тесты идиоматичные решения, есть ли "
+            "в задачах реальный вызов и нет ли противоречий с индустриальной практикой.",
+            "stepik_check_lesson используй как подсказку для проверки несогласованности и забеганий вперёд "
+            "по новым темам курса.",
+        ],
+    },
 }
+LEVELS = {name: profile["role"] for name, profile in STUDENT_PROFILES.items()}
 
 
 def _lesson_key(key):
@@ -90,6 +141,7 @@ def logic_skeleton(manifest, titles):
         "## О курсе", "",
         "- **Цель курса:**",
         "- **Для кого:**",
+        "- **Уже знает на входе (термины):**",
         "- **Что ученик умеет в конце:**",
         "- **Сквозной пример или проект:**", "",
     ]
@@ -149,6 +201,71 @@ def split_terms(value):
     return terms
 
 
+PREREQ_LABEL = "Уже знает на входе (термины):"
+STYLE_LEVEL_LABEL = "Уровень ученика на входе:"
+STYLE_SKILLS_LABEL = "Что ученик уже должен уметь:"
+STYLE_PREREQ_LABELS = ("Уже знает термины (пререквизиты):", "Уже знает термины:", "Пререквизиты:")
+
+
+def parse_course_prerequisites(text):
+    """Термины из «Уже знает на входе (термины):» в разделе «О курсе» карты COURSE_LOGIC.md."""
+    in_about = False
+    for line in (text or "").splitlines():
+        if line.startswith("## "):
+            in_about = "О курсе" in line
+            continue
+        if in_about and PREREQ_LABEL in line:
+            value = line.split(PREREQ_LABEL, 1)[1].replace("**", "").strip()
+            return split_terms(value)
+    return []
+
+
+def _map_level_name(value):
+    text = (value or "").strip().lower()
+    if not text:
+        return None
+    if any(word in text for word in ("intermediate", "средн", "мидл", "middle", "ступень 2")):
+        return "intermediate"
+    if any(word in text for word in ("experienced", "опытн", "senior", "продвинут")):
+        return "experienced"
+    if any(word in text for word in ("novice", "нович", "с нуля", "базов")):
+        return "novice"
+    return None
+
+
+def read_course_student_defaults(folder):
+    """Читает уровень на входе, background и пререквизиты из COURSE_STYLE.md (если файл есть)."""
+    path = sw._inside(folder, "COURSE_STYLE.md")
+    if not path.is_file():
+        return {"level": None, "background": "", "prerequisites": []}
+    level, background, prereqs = None, "", []
+    in_audience = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            in_audience = "Для кого" in line
+            continue
+        if not in_audience:
+            continue
+        clean = re.sub(r"<!--.*?-->", "", line).strip()
+        if STYLE_LEVEL_LABEL in clean:
+            level = _map_level_name(clean.split(STYLE_LEVEL_LABEL, 1)[1].replace("**", ""))
+        elif STYLE_SKILLS_LABEL in clean:
+            value = clean.split(STYLE_SKILLS_LABEL, 1)[1].replace("**", "").strip()
+            if value not in ("", "-", "—"):
+                background = value
+        else:
+            for label in STYLE_PREREQ_LABELS:
+                if label in clean:
+                    prereqs.extend(split_terms(clean.split(label, 1)[1].replace("**", "").strip()))
+                    break
+    return {"level": level, "background": background, "prerequisites": prereqs}
+
+
+def detect_course_level(folder):
+    """Уровень ученика из COURSE_STYLE.md, по умолчанию 'novice'."""
+    return read_course_student_defaults(folder)["level"] or "novice"
+
+
 def _read_manifest(folder, course_id):
     index = sw._inside(folder, ".course.json")
     try:
@@ -203,14 +320,16 @@ def last_handoff(folder):
     return f"sessions/{names[-1]}" if names else None
 
 
-def start_editing(client, course_id, mode="edit", level="novice"):
+def start_editing(client, course_id, mode="edit", level=None, background=""):
     """Готовит папку курса к совместной работе и возвращает, что в карте ещё не заполнено."""
     if type(course_id) is not int or course_id < 1:
         raise StepikError("course_id must be a positive integer", status=400)
     if mode not in MODES:
         raise StepikError(f"mode: {' или '.join(MODES)}", status=400)
-    if level not in LEVELS:
-        raise StepikError(f"level: {' или '.join(LEVELS)}", status=400)
+    explicit_level = level if isinstance(level, str) and level.strip() else None
+    if explicit_level is not None and explicit_level not in LEVELS:
+        raise StepikError(f"level: {', '.join(LEVELS)}", status=400)
+    bg = background.strip() if isinstance(background, str) else ""
     root = sw.workspace_root()
     root.mkdir(parents=True, exist_ok=True)
     folder = sw._inside(root, f"course-{course_id}")
@@ -244,15 +363,40 @@ def start_editing(client, course_id, mode="edit", level="novice"):
         downloaded = [key for key in order if sw._inside(folder, manifest["lessons"][key]["path"]).is_file()]
         handoff = last_handoff(folder)
         if mode == "edit":
+            effective_level = None
+            level_source = None
             read_first = [LOGIC_FILE, "COURSE_STYLE.md", "DECISIONS.md", "rules/REVIEW_RULES.md"]
             rules = EDIT_RULES + COMMON_RULES
             hint = "Спроси автора, с какого урока начать."
         else:
-            read_first = ["rules/STUDENT_TEST_RULES.md", LOGIC_FILE]
-            rules = [LEVELS[level]] + STUDENT_RULES + COMMON_RULES
+            defaults = read_course_student_defaults(folder)
+            if explicit_level is not None:
+                effective_level = explicit_level
+                level_source = None
+            elif defaults["level"] is not None:
+                effective_level = defaults["level"]
+                level_source = "COURSE_STYLE.md"
+            else:
+                effective_level = "novice"
+                level_source = None
+            if not bg and defaults["background"]:
+                bg = defaults["background"]
+            profile = STUDENT_PROFILES[effective_level]
+            read_first = list(profile["read_first"])
+            if effective_level != "novice" and sw._inside(folder, "COURSE_INFO.md").is_file():
+                read_first.append("COURSE_INFO.md")
+            bg_rule = (
+                [f"Заданный автором профиль стартовых знаний ученика: {bg}. "
+                 "Опирайся на него при прохождении уроков и проверке пререквизитов."]
+                if bg else []
+            )
+            rules = [profile["role"]] + bg_rule + profile["rules"] + STUDENT_COMMON_RULES + COMMON_RULES
             hint = "Спроси автора, какие уроки пройти (по умолчанию — с первого по порядку)."
         return {
-            "status": "ready", "mode": mode, **({"level": level} if mode == "student" else {}),
+            "status": "ready", "mode": mode,
+            **({"level": effective_level} if mode == "student" else {}),
+            **({"level_source": level_source} if mode == "student" and level_source else {}),
+            **({"background": bg} if mode == "student" and bg else {}),
             "course_id": course_id, "course_path": str(folder),
             "course_logic": {"path": str(logic), "status": status},
             "lesson_count": len(order), "downloaded_lessons": len(downloaded),

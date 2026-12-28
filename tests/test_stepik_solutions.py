@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -71,6 +72,55 @@ class SolutionRunTests(unittest.TestCase):
     def test_custom_checker_is_noted(self):
         block = {**self.block, "source": {**self.block["source"], "code": "def check(reply, clue): return 1"}}
         self.assertIn("свой checker", solution.run_code(block, GOOD_CODE)["note"])
+
+    def test_rust_missing_rustc_is_not_run(self):
+        block = {
+            "name": "code",
+            "source": {
+                "code": steps.DEFAULT_CODE_CHECKER,
+                "execution_time_limit": 2,
+                "templates_data": "::rust\nfn main() {}\n",
+                "test_cases": [["5 5\n", "10\n"]],
+            },
+        }
+        with patch.dict(solution.RUNTIMES, {".rs": ("rust", lambda: None)}):
+            report = solution.run_code(block, "fn main() {}")
+        self.assertEqual(report["status"], "not_run")
+        self.assertIn("Не найден интерпретатор", report["note"])
+
+    @unittest.skipUnless(shutil.which("rustc"), "rustc not installed")
+    def test_rust_solution_passes_fails_and_reports_compile_error(self):
+        block = {
+            "name": "code",
+            "source": {
+                "code": steps.DEFAULT_CODE_CHECKER,
+                "execution_time_limit": 2,
+                "templates_data": "::rust\nfn main() {}\n",
+                "test_cases": [["5 5\n", "10\n"], ["2 3\n", "5\n"]],
+            },
+        }
+        good_rust = (
+            "use std::io;\n"
+            "fn main() {\n"
+            "    let mut s = String::new();\n"
+            "    io::stdin().read_line(&mut s).unwrap();\n"
+            "    let mut it = s.split_whitespace().map(|x| x.parse::<i32>().unwrap());\n"
+            "    println!(\"{}\", it.next().unwrap() + it.next().unwrap());\n"
+            "}\n"
+        )
+        passed = solution.run_code(block, good_rust)
+        self.assertEqual((passed["status"], passed["passed"], passed["total"], passed["language"]),
+                         ("passed", 2, 2, "rust"))
+        self.assertEqual(passed["failures"], [])
+
+        failed = solution.run_code(block, 'fn main() { println!("0"); }\n')
+        self.assertEqual((failed["status"], failed["passed"], failed["total"]), ("failed", 0, 2))
+        self.assertEqual(failed["failures"][0]["expected"], "10\n")
+
+        broken = solution.run_code(block, "fn main() { let x: i32 = \"oops\"; }\n")
+        self.assertEqual((broken["status"], broken["passed"], broken["total"]), ("failed", 0, 2))
+        self.assertIn("compile_error", broken)
+        self.assertIn("E0308", broken["compile_error"])
 
 
 class SolutionPublishingTests(unittest.TestCase):

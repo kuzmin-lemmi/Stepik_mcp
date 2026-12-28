@@ -218,6 +218,13 @@ class LessonCheckAndStatusTests(PreparedCourse):
         self.assertIn("1.2", result["next"][0])
         self.assertIn("2.1", result["next"][2])
 
+    def test_status_recognizes_leveled_student_report(self):
+        self.prepare()
+        sessions = self.folder / "sessions"
+        (sessions / "2026-12-28-student-1.2-intermediate.md").write_text("report", encoding="utf-8")
+        result = coursemap.course_status(1)
+        self.assertEqual(result["reports"], {"1.2": {"student": "sessions/2026-12-28-student-1.2-intermediate.md"}})
+
     def test_references_skip_headings_and_the_current_lesson(self):
         steps = [{"number": 1, "condition": "### Шаг 1. Начало\nВ уроке 5.2 мы здесь. В модуле 5 тоже. "
                                             "Это появится в модуле 7, а в уроке 5.1 было.\n"
@@ -234,6 +241,61 @@ class LessonCheckAndStatusTests(PreparedCourse):
         self.assertTrue(lessoncheck.term_pattern("`len()`").search("x = len(s)"))
         self.assertFalse(lessoncheck.term_pattern("`len()`").search("s.blen(x)"))
         self.assertTrue(lessoncheck.term_pattern("loop").search("A Loop"))
+
+    def test_prerequisites_and_level_threshold_in_check_lesson(self):
+        path = self.prepare()
+        logic = self.folder / "COURSE_LOGIC.md"
+        logic.write_text(
+            logic.read_text(encoding="utf-8").replace(
+                "- **Уже знает на входе (термины):**",
+                "- **Уже знает на входе (термины):** цикл, `for`",
+            ),
+            encoding="utf-8",
+        )
+        long_prose = " ".join(["слово"] * 420)
+        path.write_text(
+            "---\nformat: 6\n---\n# L\n\n<!-- step_id: 21 -->\n## Шаг 1\n\n"
+            f"Цикл и `for` уже известны. {long_prose}\n",
+            encoding="utf-8",
+        )
+        novice = lessoncheck.check_lesson(1, "1.2", level="novice")
+        ahead_terms = {item["term"] for item in novice["ahead_of_map"]}
+        self.assertNotIn("цикл", ahead_terms)
+        self.assertNotIn("`for`", ahead_terms)
+        self.assertEqual(novice["long_step_threshold"], 350)
+        self.assertEqual(len(novice["long_steps"]), 1)
+
+        mid = lessoncheck.check_lesson(1, "1.2", level="intermediate")
+        self.assertEqual(mid["level"], "intermediate")
+        self.assertEqual(mid["long_step_threshold"], 550)
+        self.assertEqual(mid["long_steps"], [])
+
+    def test_audit_tasks_and_missing_images(self):
+        path = self.prepare()
+        img_dir = path.parent / "img"
+        img_dir.mkdir(exist_ok=True)
+        (img_dir / "ok.png").write_bytes(b"png")
+        content = (
+            "---\nformat: 6\n---\n# Audit\n\n"
+            "<!-- step_id: 31 -->\n## Шаг 1\n\n"
+            "![ok](img/ok.png)\n![bad](img/missing.png)\n![ext](https://example.com/a.png)\n\n"
+            "<!-- step_id: 32 -->\n## Шаг 2\n\nНапишите решение.\n\n"
+            "```yaml stepik\ntype: code\nsamples_count: 0\ntests:\n  - ['1', '1']\n```\n\n"
+            "<!-- step_id: 33 -->\n## Шаг 3\n\nВыберите ответ.\n\n"
+            "```yaml stepik\ntype: choice\nmultiple: false\noptions:\n"
+            "  - text: 'Очень подробный и длинный правильный ответ с пояснением деталей работы механизма'\n"
+            "    is_correct: true\n"
+            "  - text: 'Нет'\n    is_correct: false\n"
+            "  - text: 'Да'\n    is_correct: false\n```\n"
+        )
+        path.write_text(content, encoding="utf-8")
+        result = lessoncheck.check_lesson(1, "1.2")
+        issue_kinds = {(item["step"], item["kind"]) for item in result["task_issues"]}
+        self.assertIn((2, "missing_solution"), issue_kinds)
+        self.assertIn((2, "no_sample_tests"), issue_kinds)
+        self.assertIn((3, "correct_option_stands_out"), issue_kinds)
+        self.assertIn((3, "no_option_feedback"), issue_kinds)
+        self.assertEqual(result["missing_images"], [{"step": 1, "image": "img/missing.png"}])
 
 
 class ModePromptTests(unittest.TestCase):
@@ -254,6 +316,20 @@ class ModePromptTests(unittest.TestCase):
         self.assertIn("266999", text)
         self.assertIn("5.2", text)
         self.assertIn("stepik_start_editing", text)
+
+    def test_student_prompt_supports_intermediate_and_background(self):
+        text = server.prompt_student("266999", "1.1", level="intermediate", background="прошёл Ступень 1 Rust")
+        self.assertIn("специалист среднего уровня", text)
+        self.assertIn("level='intermediate'", text)
+        self.assertIn("rules/STUDENT_INTERMEDIATE_RULES.md", text)
+        self.assertIn("-intermediate.md", text)
+        self.assertIn("Ступень 1 Rust", text)
+        self.assertNotIn("знает только пройденные уроки", text)
+
+        novice = server.prompt_student("266999", "1.1")
+        self.assertIn("level='novice'", novice)
+        self.assertIn("rules/STUDENT_TEST_RULES.md", novice)
+        self.assertIn("знает только пройденные уроки", novice)
 
 
 if __name__ == "__main__":

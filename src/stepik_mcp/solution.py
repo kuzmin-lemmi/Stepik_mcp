@@ -22,9 +22,11 @@ RUNTIMES = {
     ".jl": ("julia", lambda: shutil.which("julia")),
     ".lua": ("lua", lambda: shutil.which("lua") or shutil.which("lua54")
              or shutil.which("lua53") or shutil.which("luajit")),
+    ".rs": ("rust", lambda: shutil.which("rustc")),
 }
-SUPPORTED = "Python, Julia и Lua"
+SUPPORTED = "Python, Julia, Lua и Rust"
 MAX_REPORTED = 3
+RUST_COMPILE_TIMEOUT = 30
 
 
 def _clip(text, limit=200):
@@ -33,7 +35,8 @@ def _clip(text, limit=200):
 
 
 def _environment():
-    keep = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "HOME", "USERPROFILE", "LANG")
+    keep = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE",
+            "LANG", "RUSTUP_HOME", "CARGO_HOME")
     env = {key: os.environ[key] for key in keep if key in os.environ}
     env["PYTHONIOENCODING"] = "utf-8"
     return env
@@ -47,6 +50,8 @@ def _extension_for(language):
         return ".jl"
     if name.startswith("lua"):
         return ".lua"
+    if name.startswith("rust"):
+        return ".rs"
     return None
 
 
@@ -126,16 +131,52 @@ def run_code(block, code, language=None):
         limit = 15
 
     failures = []
+    warnings = ""
     with tempfile.TemporaryDirectory(prefix="stepik-solution-") as work:
         program_path = Path(work) / f"main{extension}"
         program_path.write_text(program, encoding="utf-8")
+        if extension == ".rs":
+            binary = Path(work) / ("main.exe" if os.name == "nt" else "main")
+            compile_timeout = max(limit, RUST_COMPILE_TIMEOUT)
+            try:
+                compiled = subprocess.run(
+                    [interpreter, "--edition=2021", str(program_path), "-o", str(binary)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=compile_timeout, cwd=work, env=_environment(),
+                )
+            except subprocess.TimeoutExpired:
+                report = {
+                    "status": "failed", "language": language, "passed": 0, "total": len(tests),
+                    "compile_error": f"превышено время компиляции {compile_timeout} с",
+                    "failures": [{"test": 0, "error": f"превышено время компиляции {compile_timeout} с"}],
+                }
+                if source.get("code") != DEFAULT_CODE_CHECKER:
+                    report["note"] = "У задачи свой checker; локально вывод сравнивается с ожидаемым без пробелов по краям"
+                return report
+            if compiled.returncode != 0:
+                stderr = (compiled.stderr or "").strip()
+                first_line = next((line for line in stderr.splitlines() if line.strip()), f"код {compiled.returncode}")
+                report = {
+                    "status": "failed", "language": language, "passed": 0, "total": len(tests),
+                    "compile_error": _clip(stderr or first_line, 500),
+                    "failures": [{"test": 0, "error": _clip(first_line, 200)}],
+                }
+                if source.get("code") != DEFAULT_CODE_CHECKER:
+                    report["note"] = "У задачи свой checker; локально вывод сравнивается с ожидаемым без пробелов по краям"
+                return report
+            warn_lines = [line for line in (compiled.stderr or "").splitlines() if "warning:" in line]
+            if warn_lines:
+                warnings = _clip("\n".join(warn_lines), 300)
+            command = [str(binary)]
+        else:
+            command = [interpreter, str(program_path)]
         for number, test in enumerate(tests, 1):
             if not isinstance(test, (list, tuple)) or len(test) != 2:
                 raise StepikError(f"test_cases[{number}]: ожидается пара [ввод, вывод]", status=400)
             given, expected = str(test[0]), str(test[1])
             try:
                 result = subprocess.run(
-                    [interpreter, str(program_path)], input=given, capture_output=True,
+                    command, input=given, capture_output=True,
                     text=True, encoding="utf-8", errors="replace", timeout=limit,
                     cwd=work, env=_environment(),
                 )
@@ -152,6 +193,7 @@ def run_code(block, code, language=None):
         "status": "passed" if not failures else "failed", "language": language,
         "passed": len(tests) - len(failures), "total": len(tests),
         "failures": failures[:MAX_REPORTED],
+        **({"warnings": warnings} if warnings else {}),
     }
     if source.get("code") != DEFAULT_CODE_CHECKER:
         report["note"] = "У задачи свой checker; локально вывод сравнивается с ожидаемым без пробелов по краям"

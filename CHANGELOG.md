@@ -4,6 +4,24 @@
 
 ## [Unreleased]
 
+### Добавлено
+
+- Конвейер создания и проверки практики:
+  - Шаблон `rules/TASK_PATTERNS.md` с 3 форматами сильных квизов, лестницей из 3 задач на код, чек-листом качества и политикой открытых источников (MIT / Apache-2.0).
+  - `stepik_design_practice` и промпт `stepik_create_tasks`: матрица покрытия терминов урока, непокрытые темы, запрещённые будущие термины и план практики под уровень курса.
+  - `stepik_verify_tasks`: автоматический краш-тест задач на код и квизов (структура YAML и `steps.validate`, число/дубли/константность тестов, совпадение примеров условия с `tests`, прогон `solution:` и проверка предупреждений компилятора, утечка решения в шаблон, забегание вперёд, `feedback` и длина вариантов, реальная компиляция Rust-кода в квизах и ответах).
+  - `stepik_search_github_patterns`: встроенный банк паттернов по 10 темам Rust + опциональный поиск метаданных по белому списку открытых репозиториев GitHub (`google/comprehensive-rust`, `rust-lang/rustlings`, `rust-lang/rust-by-example`, `mainmatter/100-exercises-to-learn-rust`, `exercism/rust`) с мягким fallback при недоступности API.
+- Совместимость `lessoncheck._audit_tasks_and_images` с обоими флагами правильного ответа (`correct` и `is_correct`) в YAML квизов.
+
+- Проверка Rust-решений в `stepik_check_solution` и при `stepik_plan_push` (`solution: *.rs`): локальная компиляция `rustc --edition=2021` во временной папке, прогон бинарника на всех тестах шага, возврат `compile_error` и `warnings`.
+- Запуск Rust-примеров в `stepik_run_examples`: блоки ```` ```rust ```` с `fn main()` компилируются и сверяются по выводу; блоки ```` ```rust,compile_fail ```` и примеры перед `error[E0XXX]` проверяются на реальную ошибку компиляции и совпадение кода ошибки.
+- Учёт пререквизитов и уровня курса в `stepik_check_lesson`, `stepik_check_course` и `stepik_glossary`: секция «Уже знает на входе (термины)» в `COURSE_LOGIC.md` и «Уже знает термины (пререквизиты)» в `COURSE_STYLE.md`, порог длины шага по уровню (`novice`: 350, `intermediate`: 550, `experienced`: 600).
+- Автопроверка заданий и локальных картинок в `stepik_check_lesson` / `stepik_check_course`: отсутствие `solution:`, пустой `tests:`, `samples_count: 0`, выделяющийся длиной правильный ответ в `choice`, отсутствие `feedback` у вариантов и несуществующие локальные картинки.
+- Нормализация ошибок компилятора Rust (`error[E0XXX]`) в `stepik_task_mistakes`: группировка `by: "compiler_error"` с заменой конкретных имён в обратных кавычках на `` `...` ``.
+- Автоопределение уровня и `background` из `COURSE_STYLE.md` в `stepik_start_editing(..., mode="student")` (при незаданном `level`).
+- Ученик-тестировщик среднего уровня и три полноценных профиля (`level="novice"`, `"intermediate"`, `"experienced"`): для каждого уровня теперь свой набор правил без противоречий, отдельный файл критериев в папке курса (`rules/STUDENT_TEST_RULES.md`, `rules/STUDENT_INTERMEDIATE_RULES.md`, `rules/STUDENT_EXPERIENCED_RULES.md`) и опора на стартовые требования из `COURSE_STYLE.md`, `COURSE_INFO.md` (если есть) и `COURSE_LOGIC.md`.
+- Опциональный параметр `background` в `stepik_start_editing` и подсказке `stepik_student` для передачи профиля стартовых знаний ученика (например, прохождение предыдущей ступени курса). Подсказка `stepik_student` формирует инструкции и имя отчёта с учётом уровня.
+
 ## [0.6.0] — 2026-12-25
 
 Публикация решений заданий и закрепление комментариев, демо-доступ к урокам (переключение настройки «Публичный», `is_public`) и статус демо-доступа в структуре курса.
