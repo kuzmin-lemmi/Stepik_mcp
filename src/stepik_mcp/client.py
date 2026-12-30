@@ -5,9 +5,11 @@ publish.py после проверки списка разрешённых ку�
 """
 
 import base64
+import http.client
 import json
 import os
 import re
+import threading
 import time
 import uuid
 import urllib.error
@@ -15,7 +17,12 @@ import urllib.parse
 import urllib.request
 
 BASE_URL = os.environ.get("STEPIK_BASE_URL", "https://stepik.org").rstrip("/")
-TIMEOUT = int(os.environ.get("STEPIK_TIMEOUT", "30"))
+TIMEOUT = int(os.environ.get("STEPIK_TIMEOUT", "15"))
+WRITE_TIMEOUT = int(os.environ.get("STEPIK_WRITE_TIMEOUT", str(max(TIMEOUT, 30))))
+RETRIES = max(1, int(os.environ.get("STEPIK_RETRIES", "3")))
+RETRY_BACKOFF = float(os.environ.get("STEPIK_RETRY_BACKOFF", "0.5"))
+RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+TRANSIENT_ERRORS = (TimeoutError, urllib.error.URLError, http.client.HTTPException, OSError)
 
 # Ограничение на число id в одном запросе: Stepik отбивает слишком длинный заголовок.
 IDS_CHUNK = 20
@@ -36,6 +43,7 @@ class StepikClient:
         self.base_url = base_url
         self._token = None
         self._expires_at = 0.0
+        self._token_lock = threading.Lock()
 
     # -- авторизация -------------------------------------------------------
 
@@ -50,27 +58,38 @@ class StepikClient:
             },
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-                payload = json.loads(resp.read().decode())
-        except urllib.error.HTTPError as exc:
-            raise StepikError(
-                f"Stepik отклонил client_credentials ({exc.code}). "
-                "Проверь CLIENT_ID/CLIENT_SECRET и что у приложения "
-                "Client type = Confidential, Grant type = Client credentials.",
-                status=401,
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise StepikError(f"Не достучаться до Stepik: {exc.reason}") from exc
+        payload = None
+        for attempt in range(1, RETRIES + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                    payload = json.loads(resp.read().decode())
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code in RETRYABLE_STATUSES and attempt < RETRIES:
+                    time.sleep(RETRY_BACKOFF * attempt)
+                    continue
+                raise StepikError(
+                    f"Stepik отклонил client_credentials ({exc.code}). "
+                    "Проверь CLIENT_ID/CLIENT_SECRET и что у приложения "
+                    "Client type = Confidential, Grant type = Client credentials.",
+                    status=401,
+                ) from exc
+            except TRANSIENT_ERRORS as exc:
+                if attempt < RETRIES:
+                    time.sleep(RETRY_BACKOFF * attempt)
+                    continue
+                reason = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
+                raise StepikError(f"Не достучаться до Stepik: {reason}") from exc
 
         self._token = payload["access_token"]
         # Обновляемся заранее, чтобы не поймать протухший токен на середине обхода.
         self._expires_at = time.time() + int(payload.get("expires_in", 36000)) - 300
 
     def token(self):
-        if not self._token or time.time() >= self._expires_at:
-            self._fetch_token()
-        return self._token
+        with self._token_lock:
+            if not self._token or time.time() >= self._expires_at:
+                self._fetch_token()
+            return self._token
 
     # -- запросы -----------------------------------------------------------
 
@@ -91,28 +110,42 @@ class StepikClient:
         return self._request(url, endpoint)
 
     def _request(self, url, endpoint, method="GET", data=None, content_type=None):
-        headers = {"Authorization": "Bearer " + self.token()}
-        if content_type:
-            headers["Content-Type"] = content_type
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-                body = resp.read().decode()
-                return json.loads(body) if body else {}
-        except urllib.error.HTTPError as exc:
-            if exc.code == 403:
-                raise StepikError(
-                    f"403 на {endpoint}. Скорее всего у аккаунта, которому "
-                    "принадлежит OAuth-приложение, нет авторских прав на этот курс.",
-                    status=403,
-                ) from exc
-            detail = ""
-            if method != "GET":
-                # Текст ошибки валидации помогает понять, какое поле не понравилось Stepik.
-                detail = ": " + exc.read().decode(errors="replace")[:300]
-            raise StepikError(f"Stepik вернул {exc.code} на {method} {endpoint}{detail}", status=502) from exc
-        except urllib.error.URLError as exc:
-            raise StepikError(f"Сеть до Stepik: {exc.reason}") from exc
+        # Повторяем только идемпотентные GET: повтор POST/PUT после таймаута мог бы создать дубль.
+        attempts = RETRIES if method == "GET" else 1
+        timeout = TIMEOUT if method == "GET" else WRITE_TIMEOUT
+
+        for attempt in range(1, attempts + 1):
+            headers = {"Authorization": "Bearer " + self.token()}
+            if content_type:
+                headers["Content-Type"] = content_type
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    body = resp.read().decode()
+                    return json.loads(body) if body else {}
+            except urllib.error.HTTPError as exc:
+                if method == "GET" and exc.code in RETRYABLE_STATUSES and attempt < attempts:
+                    time.sleep(RETRY_BACKOFF * attempt)
+                    continue
+                if exc.code == 403:
+                    raise StepikError(
+                        f"403 на {endpoint}. Скорее всего у аккаунта, которому "
+                        "принадлежит OAuth-приложение, нет авторских прав на этот курс.",
+                        status=403,
+                    ) from exc
+                detail = ""
+                if method != "GET":
+                    # Текст ошибки валидации помогает понять, какое поле не понравилось Stepik.
+                    detail = ": " + exc.read().decode(errors="replace")[:300]
+                status = exc.code if exc.code in (400, 401, 403, 404, 409, 429) else 502
+                raise StepikError(f"Stepik вернул {exc.code} на {method} {endpoint}{detail}", status=status) from exc
+            except TRANSIENT_ERRORS as exc:
+                if attempt < attempts:
+                    time.sleep(RETRY_BACKOFF * attempt)
+                    continue
+                reason = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
+                hint = "" if method == "GET" else " (проверь состояние на Stepik перед повтором)"
+                raise StepikError(f"Сеть до Stepik ({method} {endpoint}): {reason}{hint}", status=502) from exc
 
     # -- запись (только через publish.py) -----------------------------------
 
