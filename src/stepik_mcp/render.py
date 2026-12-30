@@ -574,6 +574,19 @@ def render_step(step_source, raw=False, answers=True, legacy=False):
         if src.get("max_error") is not None:
             lines += [f"**Допуск:** {src['max_error']}", ""]
 
+    elif kind == "external-grader":
+        if src.get("queue_name"):
+            lines.append(f"**Очередь:** `{src['queue_name']}`")
+        payload = src.get("grader_payload")
+        if isinstance(payload, dict) and payload:
+            lines.append(f"**Payload:** `{payload}`")
+        if src.get("queue_name") or payload:
+            lines.append("")
+        template = src.get("template")
+        if template:
+            lang = src.get("language") or ""
+            lines += [f"**Шаблон ({lang or 'text'}):**", "```" + lang, template, "```", ""]
+
     elif kind == "code":
         # В code-шагах Stepik пользовательские шаблоны и примеры лежат
         # в block["options"]. block["source"]["code"] — это строка с

@@ -8,8 +8,11 @@
 Поиск эвристический: русские слова сравниваются по основе, агент проверяет каждую находку.
 """
 
+import json
+import os
 import re
 from datetime import datetime
+from pathlib import Path
 
 from . import coursemap
 from . import workspace as sw
@@ -115,6 +118,62 @@ def _find(patterns, steps, lesson_position=None):
         for match in sorted(matches, key=lambda item: item.start()):
             found.append({"step": step["number"], "quote": _quote(text, match.start(), match.end())})
     return found
+
+
+def _external_grader_config(folder):
+    cfg = {}
+    cfg_path = Path(folder) / ".external-grader.json"
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg = loaded
+        except ValueError:
+            pass
+    if os.environ.get("STEPIK_EXTERNAL_GRADER_TASKS_DIR"):
+        cfg["tasks_dir"] = os.environ["STEPIK_EXTERNAL_GRADER_TASKS_DIR"]
+    return cfg
+
+
+def _check_external_grader(steps, folder):
+    cfg = _external_grader_config(folder)
+    tasks_dir_raw = cfg.get("tasks_dir")
+    tasks_dir = Path(tasks_dir_raw) if tasks_dir_raw else None
+    prod_queue = str(cfg.get("prod_queue") or "").strip()
+    issues = []
+    for step in steps:
+        if step["kind"] != "external-grader":
+            continue
+        data = step.get("data") or {}
+        source = data.get("source") if isinstance(data.get("source"), dict) else data
+        queue = str(source.get("queue_name") or "").strip()
+        payload = source.get("grader_payload")
+        if not queue:
+            issues.append({"step": step["number"], "severity": "error", "message": "queue_name пустой"})
+        elif prod_queue and queue != prod_queue:
+            issues.append({
+                "step": step["number"], "severity": "warning",
+                "message": f"queue_name='{queue}' не совпадает с prod_queue='{prod_queue}'",
+            })
+        elif "testing" in queue.lower():
+            issues.append({
+                "step": step["number"], "severity": "warning",
+                "message": f"указана тестовая очередь '{queue}' — перед публикацией замени на боевую",
+            })
+        task_id = payload.get("task_id") if isinstance(payload, dict) else None
+        if not isinstance(task_id, str) or not task_id.strip():
+            issues.append({
+                "step": step["number"], "severity": "warning",
+                "message": "не задан grader_payload.task_id",
+            })
+        elif tasks_dir is not None:
+            task_yaml = tasks_dir / task_id.strip() / "task.yaml"
+            if not task_yaml.is_file():
+                issues.append({
+                    "step": step["number"], "severity": "error",
+                    "message": f"задача '{task_id.strip()}' не найдена в {tasks_dir}",
+                })
+    return issues
 
 
 def _logic_or_empty(folder):
@@ -239,8 +298,9 @@ def check_lesson(course_id, lesson_position, level=None):
     threshold = LONG_STEP_WORDS_BY_LEVEL[effective_level]
     prereqs = _prerequisites(folder)
     found = _check(path, lesson_position, logic, folder=folder, prerequisites=prereqs, long_step_words=threshold)
+    eg_issues = _check_external_grader(found["steps"], folder)
     entry = (logic or {}).get(lesson_position)
-    return {
+    result = {
         "status": "ok", "course_id": course_id, "lesson": lesson_position, "path": str(path),
         "level": effective_level, "long_step_threshold": threshold,
         "step_count": len(found["steps"]), "course_logic": logic is not None, "in_map": entry is not None,
@@ -259,6 +319,9 @@ def check_lesson(course_id, lesson_position, level=None):
         if logic is not None else
         "Карты курса нет (stepik_start_editing): забегание вперёд не проверялось, остальное — эвристика.",
     }
+    if eg_issues or any(s["kind"] == "external-grader" for s in found["steps"]):
+        result["external_grader_issues"] = eg_issues
+    return result
 
 
 def _unique(directory, name):

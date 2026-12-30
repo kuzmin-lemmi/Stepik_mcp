@@ -559,7 +559,7 @@ def stepik_refresh_lesson(course_id: int, lesson_position: str, apply: bool = Fa
 @mcp.tool(
     description="План публикации урока из локального файла на Stepik. Ничего не отправляет. "
     "Сравнивает шаги файла (метки <!-- step_id: N -->) с исходниками на момент скачивания и с уроком на Stepik. "
-    "Публикует текстовые шаги и задания choice, string, number, matching, sorting, free-answer, code: настройки "
+    "Публикует текстовые шаги и задания choice, string, number, matching, sorting, free-answer, code, external-grader: настройки "
     "задания правятся в блоке ```yaml stepik в конце шага. Баллы задания — ключ cost: N в этом блоке (целое "
     "число от 0 до 10000; у нового задания по умолчанию 1; если в YAML существующего задания cost нет, стоимость "
     "не меняется). Новый шаг — строка <!-- new_step -->, для задания с "

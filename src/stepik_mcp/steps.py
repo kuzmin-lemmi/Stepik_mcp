@@ -74,8 +74,8 @@ class Field:
 class Items(Field):
     """Список объектов: варианты теста, пары, ответы. Лишние ключи элементов сохраняются."""
 
-    def __init__(self, name, path, fields):
-        super().__init__(name, path)
+    def __init__(self, name, path, fields, default=MISSING):
+        super().__init__(name, path, default=default)
         self.fields = fields
 
     def read(self, block):
@@ -235,6 +235,17 @@ SPECS = {
         Tests("tests", ("source", "test_cases")),
         Field("checker", ("source", "code")),
     ],
+    "external-grader": [
+        Field("queue_name", ("source", "queue_name")),
+        Field("is_text_enabled", ("source", "is_text_enabled"), True),
+        Field("language", ("source", "language"), ""),
+        Field("template", ("source", "template"), ""),
+        Items("files", ("source", "files"), [
+            Field("label", ("label",)),
+            Field("filename", ("filename",)),
+        ], default=[]),
+        Field("grader_payload", ("source", "grader_payload"), {}),
+    ],
 }
 # Типы без удобной схемы (table, parsons, fill-blanks и новые) показывают source целиком.
 GENERIC = [Field("source", ("source",), {})]
@@ -296,6 +307,8 @@ DEFAULT_SOURCES = {
              "samples_count": 0, "templates_data": "::python3\n", "is_time_limit_scaled": True,
              "is_memory_limit_scaled": True, "is_run_user_code_allowed": True, "manual_time_limits": [],
              "manual_memory_limits": [], "test_archive": [], "test_cases": []},
+    "external-grader": {"queue_name": "", "is_text_enabled": True, "language": "", "template": "",
+                        "files": [], "grader_payload": {}},
 }
 PUBLISHABLE = set(DEFAULT_SOURCES)
 
@@ -395,6 +408,25 @@ def validate(block):
         templates = parse_templates(source.get("templates_data"))
         if templates is not None and not templates:
             problems.append("нет ни одного языка в templates")
+    elif kind == "external-grader":
+        if not str(source.get("queue_name", "")).strip():
+            problems.append("queue_name пустой")
+        is_text = source.get("is_text_enabled", True)
+        if not isinstance(is_text, bool):
+            problems.append("is_text_enabled: ожидается true или false")
+        files = source.get("files")
+        if not isinstance(files, list):
+            problems.append("files: ожидается список")
+            files = []
+        else:
+            for number, item in enumerate(files, 1):
+                if not isinstance(item, dict) or not str(item.get("label", "")).strip() or not str(
+                        item.get("filename", "")).strip():
+                    problems.append(f"files[{number}]: нужны непустые label и filename")
+        if is_text is False and not files:
+            problems.append("нужен текстовый редактор (is_text_enabled: true) или хотя бы один файл в files")
+        if not isinstance(source.get("grader_payload", {}), dict):
+            problems.append("grader_payload: ожидается словарь (JSON-объект)")
     if problems:
         raise StepikError(f"Задание {kind} не прошло проверку: " + "; ".join(problems), status=400)
 

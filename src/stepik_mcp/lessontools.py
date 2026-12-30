@@ -5,6 +5,7 @@
 """
 
 import html
+import json
 import os
 import re
 import shutil
@@ -25,6 +26,9 @@ from .steps import load_yaml, split_body
 FENCE_OPEN = re.compile(r"^(\s*)(`{3,})\s*([\w+#.-]*)(.*)$")
 PYTHON = {"python", "py", "python3"}
 RUST = {"rust", "rs"}
+FORTRAN = {"fortran", "f90", "f95", "f03", "f08"}
+FORTRAN_PROGRAM_RE = re.compile(r"(?im)^\s*program\s+\w+")
+FORTRAN_END_RE = re.compile(r"(?im)^\s*end\s+program\b")
 OUTPUT = {"", "text", "output", "console", "plaintext", "txt", "out"}
 MAX_GAP = 100
 MAX_RUNS = 100
@@ -246,9 +250,70 @@ def _run_rust_example(entry, block, expected):
             entry.update(status="differs", expected=_clip(expected.strip()), got=_clip(got.strip()))
 
 
+def _is_fortran_block(block):
+    if block["lang"] in FORTRAN:
+        return True
+    if block["lang"] == "" and FORTRAN_PROGRAM_RE.search(block["code"]) and FORTRAN_END_RE.search(block["code"]):
+        return True
+    return False
+
+
+def _fortran_runner_cmd(folder):
+    cfg_path = Path(folder) / ".external-grader.json"
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cmd = loaded.get("fortran_runner") if isinstance(loaded, dict) else None
+            if isinstance(cmd, list) and cmd:
+                return [str(x) for x in cmd]
+        except ValueError:
+            pass
+    return None
+
+
+def _run_fortran(code, folder):
+    gfortran = shutil.which("gfortran")
+    if gfortran:
+        with tempfile.TemporaryDirectory(prefix="stepik-fortran-") as work:
+            src = Path(work) / "example.f90"
+            exe = Path(work) / ("example.exe" if sys.platform == "win32" else "example")
+            src.write_text(code, encoding="utf-8")
+            try:
+                comp = subprocess.run([gfortran, str(src), "-o", str(exe)], capture_output=True, text=True,
+                                      encoding="utf-8", errors="replace", timeout=10, cwd=work, env=_environment())
+            except subprocess.TimeoutExpired:
+                return None, "превышено время компиляции 10 с"
+            if comp.returncode != 0:
+                err = (comp.stderr or comp.stdout or "").strip()
+                return "", err.splitlines()[-1] if err else f"ошибка компиляции ({comp.returncode})"
+            try:
+                res = subprocess.run([str(exe)], input="", capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace", timeout=RUN_TIMEOUT, cwd=work, env=_environment())
+            except subprocess.TimeoutExpired:
+                return None, f"превышено время {RUN_TIMEOUT} с"
+            err = (res.stderr or "").strip()
+            return res.stdout or "", (err.splitlines()[-1] if res.returncode and err else
+                                      (f"код завершения {res.returncode}" if res.returncode else ""))
+
+    runner_cmd = _fortran_runner_cmd(folder)
+    if runner_cmd:
+        try:
+            res = subprocess.run(runner_cmd, input=code, capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, f"ошибка внешнего раннера: {exc}"
+        try:
+            data = json.loads(res.stdout or "{}")
+            return data.get("stdout", ""), data.get("error", "")
+        except ValueError:
+            return "", (res.stderr or res.stdout or f"код {res.returncode}").strip()
+
+    return "", "__NO_COMPILER__"
+
+
 def run_examples(course_id, lesson_position, step=None):
-    """Запускает примеры Python и Rust из урока и сравнивает вывод (или ошибку компиляции) с текстом."""
-    _, _, path = lesson_file(course_id, lesson_position)
+    """Запускает примеры Python, Rust и Fortran из урока и сравнивает вывод с текстом."""
+    folder, _, path = lesson_file(course_id, lesson_position)
     lines, segments = step_segments(path.read_text(encoding="utf-8"))
     results, runs, counts = [], 0, {}
     number = 0
@@ -262,15 +327,16 @@ def run_examples(course_id, lesson_position, step=None):
                                        if not line.startswith("## ")))
         blocks = code_blocks(condition)
         for index, block in enumerate(blocks):
-            is_python = block["lang"] in PYTHON
+            is_py = block["lang"] in PYTHON
             is_rust = block["lang"] in RUST
-            if not is_python and not is_rust:
+            is_ftn = not is_py and not is_rust and _is_fortran_block(block)
+            if not is_py and not is_rust and not is_ftn:
                 continue
             following = blocks[index + 1] if index + 1 < len(blocks) else None
             expected = None
-            if following and following["lang"] in OUTPUT and len(following["gap"]) <= MAX_GAP:
+            if following and following["lang"] in OUTPUT and not _is_fortran_block(following) and len(following["gap"]) <= MAX_GAP:
                 expected = following["code"]
-            entry = {"step": number, "example": index + 1, "lang": block["lang"],
+            entry = {"step": number, "example": index + 1, "lang": block["lang"] if not is_ftn else "fortran",
                      "first_line": _clip(block["code"].strip().split("\n")[0], 80)}
             if is_rust:
                 if runs >= MAX_RUNS:
@@ -281,20 +347,24 @@ def run_examples(course_id, lesson_position, step=None):
                     if not (flags & {"ignore", "no_run"}) and (has_main or "compile_fail" in flags or _expects_rust_error(expected)):
                         runs += 1
                     _run_rust_example(entry, block, expected)
-            elif re.search(r"(?m)^>>> ", block["code"]):
+            elif is_py and re.search(r"(?m)^>>> ", block["code"]):
                 entry["status"] = "repl"
             elif runs >= MAX_RUNS:
                 entry["status"] = "not_run"
             else:
                 runs += 1
-                got, error = _run_python(block["code"])
-                if got is None:
+                got, error = _run_python(block["code"]) if is_py else _run_fortran(block["code"], folder)
+                if error == "__NO_COMPILER__":
+                    entry["status"] = "no_compiler"
+                elif got is None:
                     entry["status"] = "timeout"
-                elif "EOFError" in error:
+                elif is_py and "EOFError" in error:
                     entry["status"] = "needs_input"
-                elif "ModuleNotFoundError" in error or "ImportError" in error:
+                elif is_ftn and ("end of file" in error.lower() or ("read" in error.lower() and "eof" in error.lower())):
+                    entry["status"] = "needs_input"
+                elif is_py and ("ModuleNotFoundError" in error or "ImportError" in error):
                     entry.update(status="missing_module", error=_clip(error, 160))
-                elif _fragment(block["code"], error):
+                elif is_py and _fragment(block["code"], error):
                     entry.update(status="fragment", error=_clip(error, 160))
                 elif error:
                     entry.update(status="error", error=_clip(error, 160))
@@ -357,6 +427,13 @@ def _task_html(data):
             parts.append(f"<p>Пример ввода:</p><pre>{html.escape(str(given))}</pre>"
                          f"<p>Пример вывода:</p><pre>{html.escape(str(expected))}</pre>")
         parts.append('<textarea rows="6" style="width:100%" disabled>Поле для кода</textarea>')
+    elif kind == "external-grader":
+        queue = html.escape(str(data.get("queue_name") or ""))
+        payload = html.escape(str(data.get("grader_payload") or {}))
+        template = html.escape(str(data.get("template") or ""))
+        parts.append(f"<p>External grader: <code>{queue}</code> · <code>{payload}</code></p>")
+        if data.get("is_text_enabled", True):
+            parts.append(f'<textarea rows="6" style="width:100%" disabled>{template}</textarea>')
     elif kind in ("string", "number", "free-answer"):
         parts.append('<input style="width:60%" disabled placeholder="Ответ ученика">')
     parts.append("</div>")

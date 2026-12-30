@@ -27,11 +27,22 @@ CODE = source({
 })
 TABLE = source({"name": "table", "source": {"rows": [{"name": "r", "columns": [{"choice": True}]}],
                                             "columns": [{"name": "c"}]}})
+EXTERNAL_GRADER = source({
+    "name": "external-grader",
+    "source": {
+        "queue_name": "course251069",
+        "is_text_enabled": True,
+        "language": "fortran",
+        "template": "program main\nend program main\n",
+        "files": [],
+        "grader_payload": {"task_id": "1.3-modern"},
+    },
+})
 
 
 class RoundTripTests(unittest.TestCase):
     def test_every_supported_type_round_trips(self):
-        samples = [CHOICE, CODE, TABLE,
+        samples = [CHOICE, CODE, TABLE, EXTERNAL_GRADER,
                    source({"name": "matching", "source": {"preserve_firsts_order": True, "is_html_enabled": True,
                                                           "pairs": [{"first": "a", "second": "b"}]}}),
                    source({"name": "sorting", "source": {"is_html_enabled": True, "options": [{"text": "1"}]}}),
@@ -160,6 +171,47 @@ class SplitBodyTests(unittest.TestCase):
     def test_yaml_must_be_last(self):
         self.assertEqual(steps.split_body("Текст\n\n```python\nx\n```"), ("Текст\n\n```python\nx\n```", None))
         self.assertEqual(steps.split_body("A\n\n```yaml stepik\ntype: x\n```\n"), ("A", "type: x\n"))
+
+
+class ExternalGraderTests(unittest.TestCase):
+    def test_new_block_and_validate(self):
+        body = (
+            "Напиши программу.\n\n"
+            "```yaml stepik\n"
+            "type: external-grader\n"
+            "cost: 5\n"
+            "queue_name: course251069\n"
+            "language: fortran\n"
+            "template: |\n"
+            "  program p\n"
+            "  end program p\n"
+            "grader_payload:\n"
+            "  task_id: 1.3-modern\n"
+            "```\n"
+        )
+        block, cost = steps.new_block(body)
+        self.assertEqual((block["name"], cost), ("external-grader", 5))
+        self.assertEqual(block["source"]["queue_name"], "course251069")
+        self.assertEqual(block["source"]["files"], [])
+        self.assertEqual(block["source"]["grader_payload"], {"task_id": "1.3-modern"})
+        steps.validate(block)
+
+    def test_validate_rejects_broken_external_grader(self):
+        bad_queue = copy.deepcopy(EXTERNAL_GRADER["block"])
+        bad_queue["source"]["queue_name"] = ""
+        with self.assertRaisesRegex(StepikError, "queue_name"):
+            steps.validate(bad_queue)
+
+        no_input = copy.deepcopy(EXTERNAL_GRADER["block"])
+        no_input["source"]["is_text_enabled"] = False
+        no_input["source"]["files"] = []
+        with self.assertRaisesRegex(StepikError, "is_text_enabled"):
+            steps.validate(no_input)
+
+        bad_payload = copy.deepcopy(EXTERNAL_GRADER["block"])
+        bad_payload["source"]["grader_payload"] = "not-a-dict"
+        with self.assertRaisesRegex(StepikError, "grader_payload"):
+            steps.validate(bad_payload)
 
 
 if __name__ == "__main__":
